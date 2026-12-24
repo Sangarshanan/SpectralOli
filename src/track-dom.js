@@ -1,7 +1,7 @@
 import { TRACK_SPEC_W, TRACK_SPEC_H, TRACK_WAVE_W, TRACK_WAVE_H } from './constants.js';
 import { trackLanes, trackNavigator } from './dom.js';
 import { state } from './state.js';
-import { tryCompileDSL, parse, hasSeqStatement, normalizeDSL } from './dsl.js';
+import { tryCompileDSL, parse, hasSeqStatement } from './dsl.js';
 import { setupWaveformDrag, drawTrackWaveform, sendSlicesToWorklet } from './waveform.js';
 import { detectSlices } from './slicer.js';
 
@@ -11,7 +11,7 @@ import { updateMuteSolo, startAllTracks, startSingleTrack, scheduleDSLUpdate } f
 import { duplicateTrack, removeTrack } from './tracks.js';
 import { isMac } from './shortcuts.js';
 import { drawFreqAxis } from './spectrogram.js';
-import { createTrackCodeEditor, getTrackCode, setTrackCode, setEditorError } from './code-editor.js';
+import { createTrackCodeEditor, getTrackCode, setEditorError } from './code-editor.js';
 
 // Lanes scrolled out of the viewport are skipped by the draw loop.
 const laneVisibilityObserver = new IntersectionObserver(entries => {
@@ -517,13 +517,8 @@ export function applyTrackCode(track) {
 
     state.activeTrack = track;
 
-    const raw = getTrackCode(track.codeView).trim();
-    // Reorder statements into canonical form and reflect back into the editor.
-    const src = raw ? normalizeDSL(raw) : raw;
-    if (src !== raw) setTrackCode(track.codeView, src);
-    let { code, blur, clockMod, granulate, scale, rotate, skew, transpose, requiresCanvasPool, eval2D, seqIndices, fftSize, pendingSlice, error } = src
-        ? tryCompileDSL(src)
-        : { code: 'mag', blur: null, clockMod: null, granulate: null, scale: null, rotate: null, skew: null, transpose: null, requiresCanvasPool: false, eval2D: false, seqIndices: null, fftSize: null, pendingSlice: null, error: null };
+    const src = getTrackCode(track.codeView).trim();
+    let { code, blur, clockMod, granulate, scale, rotate, skew, transpose, requiresCanvasPool, eval2D, seqIndices, fftSize, pendingSlice, error } = tryCompileDSL(src);
 
     if (track.errorSpan) {
         if (error) {
@@ -595,8 +590,7 @@ export function applyTrackCode(track) {
     }, wasAlreadyPlaying);
 
     try {
-        const ast = src ? parse(src) : null;
-        renderTrackOverlay(track, ast);
+        renderTrackOverlay(track, parse(src));
     } catch {
         renderTrackOverlay(track, null);
     }

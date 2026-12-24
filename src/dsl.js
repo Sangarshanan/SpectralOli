@@ -332,7 +332,7 @@ function extractSlicePatternStmt(src) {
 }
 
 export function parse(src) {
-    let source = stripComments(src).trim();
+    let source = normalizeDSL(src);
     let fftSize = null;
     let seqIndices = null;
     let pendingSlice = null;
@@ -689,10 +689,7 @@ export function parse(src) {
 
     try {
         if (tokens.length === 0) {
-            if (fftSize === null && seqIndices === null && pendingSlice === null && clockMod === null && gainExpr === null) {
-                throw new Error(`Expected a frequency mask (e.g. 'band(200, 4000)') or a transform (e.g. 'blur(0.3, 0.5)')`);
-            }
-            // Only global directives / a seq pattern were given — valid, means passthrough.
+            // No mask or transform (empty, all commented out, or only directives / seq) — passthrough.
             return { type: 'Expression', mask: null, pipeline: [], fftSize, seqIndices, pendingSlice, clockMod, gain: gainExpr };
         }
 
@@ -726,20 +723,16 @@ export function parse(src) {
 // 1. global directives, 2. seq(...) chains, 3. frequency-region algebra, 4. spectral transforms.
 // Uses a line-by-line classifier (not ^-anchored regexes) so directives are found
 // regardless of source order or what precedes them.
-export function normalizeDSL(src) {
-    const cleaned = stripComments(src).trim();
-    if (!cleaned) return src;
-
+function normalizeDSL(src) {
     const globals = [];
     const seqStmts = [];
     const rest = [];
 
-    const lines = cleaned.split('\n');
+    const lines = stripComments(src).split('\n').map(l => l.trim()).filter(Boolean);
     let i = 0;
 
     while (i < lines.length) {
-        const line = lines[i].trim();
-        if (!line) { i++; continue; }
+        const line = lines[i];
 
         // Global directives — all single-line, identified by a leading keyword
         if (/^(clock|fft|slicep|slicem|slicee)\s+/.test(line) || /^gain\s/.test(line)) {
@@ -748,9 +741,9 @@ export function normalizeDSL(src) {
         } else if (/^seq\s*\(/.test(line)) {
             // Accumulate any continuation lines that begin with a dot-chained method
             let stmt = line;
-            while (i + 1 < lines.length && /^\s*\./.test(lines[i + 1])) {
+            while (i + 1 < lines.length && lines[i + 1].startsWith('.')) {
                 i++;
-                stmt += '\n' + lines[i].trim();
+                stmt += '\n' + lines[i];
             }
             seqStmts.push(stmt);
             i++;
@@ -922,9 +915,8 @@ export function serialize(ast) {
 // Convenience: tryCompileDSL() returns { code, blur, clockMod, granulate, scale, rotate,
 // skew, transpose, seqIndices, fftSize, pendingSlice, error } — error is null on success.
 export function tryCompileDSL(src) {
-    const trimmed = src.trim();
     try {
-        const { code, blur, clockMod, granulate, scale, rotate, skew, transpose, requiresCanvasPool, eval2D, seqIndices, fftSize, pendingSlice } = compile(parse(trimmed));
+        const { code, blur, clockMod, granulate, scale, rotate, skew, transpose, requiresCanvasPool, eval2D, seqIndices, fftSize, pendingSlice } = compile(parse(src));
         return { code, blur, clockMod, granulate, scale, rotate, skew, transpose, requiresCanvasPool, eval2D, seqIndices, fftSize, pendingSlice, error: null, errorPos: null };
     } catch (e) {
         return { code: 'mag', blur: null, clockMod: null, granulate: null, scale: null, rotate: null, skew: null, transpose: null, requiresCanvasPool: false, eval2D: false, seqIndices: null, fftSize: null, pendingSlice: null, error: e.message, errorPos: e.pos ?? null };

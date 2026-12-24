@@ -291,7 +291,6 @@ const getActiveHighlighting = () => syntaxHighlighting(
 // Runs the real parser/compiler and underlines the first error, if any.
 function dslLinter(view) {
     const src = view.state.doc.toString();
-    if (!src.trim()) return [];
     const { error, errorPos } = tryCompileDSL(src);
     if (!error) return [];
     const docLen = view.state.doc.length;
