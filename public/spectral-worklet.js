@@ -141,10 +141,7 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
                 this.sourceBuffer = new Float32Array(event.data.buffer);
                 this.loopStart = event.data.loopStart;
                 this.loopEnd = event.data.loopEnd;
-                // Reset STFT state to avoid glitches when buffer changes
-                this.inputBuffer.fill(0);
-                this.olaBuffer.fill(0);
-                this.inputWriteIndex = 0;
+                this._restartSTFT();
             } else if (event.data.type === 'updateLoopPoints') {
                 this.loopStart = event.data.loopStart;
                 this.loopEnd = event.data.loopEnd;
@@ -188,10 +185,9 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
                 }
             } else if (event.data.type === 'play') {
                 this.playing = true;
+                this._restartSTFT();
             } else if (event.data.type === 'stop') {
                 this.playing = false;
-                this.olaBuffer.fill(0);
-                this.inputWriteIndex = 0;
             } else if (event.data.type === 'updateSlices') {
                 this.slices = event.data.slices ?? null;
                 // Step widths follow slice lengths, so the layout is now stale.
@@ -259,6 +255,38 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
             return true;
         }
 
+        // Sound leaves the STFT one window after it goes in, so read the loop that far
+        // ahead: every track is then heard on the clock, whatever its fft size.
+        const time = currentTime + this.fftSize / sampleRate;
+
+        if (this.pendingClock && time >= this.pendingClock.anchorTime) {
+            this.clock = this.pendingClock;
+            this.pendingClock = null;
+        }
+
+        // Ask the main thread to flush a pending DSL update on the global downbeat.
+        const cycle = Math.floor(this._beatAt(time) / this.clock.beatsPerCycle);
+        if (this.pendingUpdate && cycle !== this._prevCycle) {
+            this.port.postMessage({ type: 'applyPending' });
+            this.pendingUpdate = null;
+        }
+        this._prevCycle = cycle;
+
+        // After a restart, first run the blocks that should already be in the buffers.
+        for (; this._warmupBlocks > 0; this._warmupBlocks--) {
+            this._renderBlock(time - this._warmupBlocks * 128 / sampleRate, output);
+        }
+        this._renderBlock(time, output);
+        return true;
+    }
+
+    _beatAt(time) {
+        const { bpm, anchorBeat, anchorTime } = this.clock;
+        return anchorBeat + (time - anchorTime) * bpm / 60;
+    }
+
+    // Outputs the next 128 samples and feeds in the 128 loop samples due at `time`.
+    _renderBlock(time, output) {
         // 1. Send the first 128 samples of the OLA buffer to the speakers
         for (let i = 0; i < 128; i++) {
             output[i] = this.olaBuffer[i];
@@ -269,30 +297,17 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
         this.olaBuffer.fill(0, this.fftSize - 128, this.fftSize);
 
         // 3. Generate 128 samples via shared clock position → buffer index
-        if (this.pendingClock && currentTime >= this.pendingClock.anchorTime) {
-            this.clock = this.pendingClock;
-            this.pendingClock = null;
-        }
-        const { bpm, beatsPerCycle, loopBeats, anchorBeat, anchorTime } = this.clock;
-        const beat = anchorBeat + (currentTime - anchorTime) * bpm / 60;
+        const { bpm, beatsPerCycle, loopBeats } = this.clock;
         const { speedMultiplier = 1.0, isReversed = false } = this.clockMod || {};
 
         const isSeq = this.seqIndices && this.seqIndices.length > 0;
         if (isSeq && !this.seqBounds) this._rebuildSeqBounds();
 
-        // Ask the main thread to flush a pending DSL update on the global downbeat.
-        const cycle = Math.floor(beat / beatsPerCycle);
-        if (this.pendingUpdate && cycle !== this._prevCycle) {
-            this.port.postMessage({ type: 'applyPending' });
-            this.pendingUpdate = null;
-        }
-        this._prevCycle = cycle;
-
         // A reversed plain loop runs backwards; a reversed seq() reverses each slice instead.
         const repeatsPerBeat = speedMultiplier / (loopBeats > 0 ? loopBeats : beatsPerCycle)
             * (isSeq ? this.seqRepeatsPerLoop : isReversed ? -1 : 1);
         // The nudge stops rounding from repeating/skipping samples at exactly natural speed.
-        const startPhase = beat * repeatsPerBeat + 1e-9;
+        const startPhase = this._beatAt(time) * repeatsPerBeat + 1e-9;
         const phaseInc = repeatsPerBeat * bpm / 60 / sampleRate;
 
         for (let i = 0; i < 128; i++) {
@@ -344,8 +359,6 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
                 this.inputWriteIndex = this.fftSize - this.hopSize;
             }
         }
-
-        return true;
     }
 
     performSTFT() {
@@ -666,6 +679,12 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
 
     // ─── General utilities ────────────────────────────────────────────────
 
+    _restartSTFT() {
+        this.olaBuffer.fill(0);
+        this.inputWriteIndex = 0;
+        this._warmupBlocks = 1.5 * this.fftSize / 128;
+    }
+
     // (Re)initialise fftSize, hopSize, the FFT instance, every STFT/blur
     // buffer, and the scale/rotate canvas pool. Called from the constructor
     // and whenever the DSL's fft(size) statement requests a new size.
@@ -679,7 +698,7 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
         this.windowedBuffer = new Float32Array(size);
         this.complexData = this.fft.createComplexArray();
         this.complexOutput = this.fft.createComplexArray();
-        this.inputWriteIndex = 0;
+        this._restartSTFT();
 
         const numBins = size / 2 + 1;
         this.origMags     = new Float32Array(numBins);

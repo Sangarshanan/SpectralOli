@@ -25,7 +25,7 @@ export function sendClockToWorklet(track) {
 export function setClock(bpm, beatsPerCycle) {
     const now = state.audioCtx?.currentTime ?? 0;
     if (state.anchorTime <= now) {
-        const time = nextDownbeat(now + 0.05);
+        const time = nextDownbeat(now + 0.25); // longer than the largest fft window
         state.anchorBeat = Math.round(beatAt(time));
         state.anchorTime = time;
     }
@@ -71,8 +71,7 @@ export function scheduleDSLUpdate(track, compiled, wasAlreadyPlaying = false) {
 }
 
 
-// Single-track start (called when a track is added while already playing)
-
+// Starts one track, and the transport with it if nothing was playing yet.
 export function startSingleTrack(track) {
     if (state.audioCtx.state === 'suspended') state.audioCtx.resume();
 
@@ -83,23 +82,8 @@ export function startSingleTrack(track) {
     });
     track.workletNode.port.postMessage({ type: 'play' });
     track.isPlaying = true;
-}
 
-// Start / stop all
-
-export function startAllTracks() {
-    if (state.audioCtx.state === 'suspended') state.audioCtx.resume();
-
-    for (const track of state.tracks.values()) {
-        sendClockToWorklet(track);
-        track.workletNode.port.postMessage({
-            type: 'updateClockMod',
-            clockMod: track.clockMod || CLOCK_DEFAULTS,
-        });
-        track.workletNode.port.postMessage({ type: 'play' });
-        track.isPlaying = true;
-    }
-
+    if (state.playing) return;
     state.playing = true;
     playBtn.textContent = '■ Stop All';
     playBtn.classList.add('active');
@@ -108,6 +92,10 @@ export function startAllTracks() {
         state.rafRunning = true;
         requestAnimationFrame(drawLoop);
     }
+}
+
+export function startAllTracks() {
+    for (const track of state.tracks.values()) startSingleTrack(track);
 }
 
 export function stopAllTracks() {

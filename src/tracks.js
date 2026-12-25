@@ -4,7 +4,7 @@ import { ensureAudioCtx, deriveLoopBeats } from './audio-context.js';
 import { tryCompileDSL } from './dsl.js';
 import { drawTrackWaveform, sendSlicesToWorklet } from './waveform.js';
 import { updatePlayButton, updateNavigator, scrollToTrack } from './navigator.js';
-import { updateMuteSolo, sendClockToWorklet, sendCompiledDSLToWorklet, startSingleTrack } from './playback.js';
+import { updateMuteSolo, sendClockToWorklet, sendCompiledDSLToWorklet, startSingleTrack, stopAllTracks } from './playback.js';
 
 // Note: buildTrackDOM / applyTrackCode are imported from track-dom.js, which in turn
 import { buildTrackDOM, unobserveTrackLane } from './track-dom.js';
@@ -150,6 +150,7 @@ export function removeTrack(id) {
     if (track.el && track.el.parentNode) track.el.parentNode.removeChild(track.el);
 
     state.tracks.delete(id);
+    if (![...state.tracks.values()].some(t => t.isPlaying)) stopAllTracks();
 
     updateMuteSolo();
     updatePlayButton();

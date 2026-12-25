@@ -7,7 +7,7 @@ import { detectSlices } from './slicer.js';
 
 import { renderTrackOverlay } from './overlay.js';
 import { updateNavigator, toggleCollapse } from './navigator.js';
-import { updateMuteSolo, startAllTracks, startSingleTrack, scheduleDSLUpdate } from './playback.js';
+import { updateMuteSolo, startSingleTrack, scheduleDSLUpdate } from './playback.js';
 import { duplicateTrack, removeTrack } from './tracks.js';
 import { isMac } from './shortcuts.js';
 import { drawFreqAxis } from './spectrogram.js';
@@ -531,17 +531,10 @@ export function unobserveTrackLane(track) {
 // Apply DSL code to a track
 
 export function applyTrackCode(track) {
-    // Capture BEFORE start calls mutate isPlaying — scheduleDSLUpdate needs
-    // to know whether the transport was *already* running so the first
-    // Ctrl+Enter (which simultaneously starts playback) is applied immediately
-    // rather than being deferred to a downbeat that hasn't happened yet.
-    const wasAlreadyPlaying = state.playing && track.isPlaying;
-
-    if (!state.playing) {
-        startAllTracks();
-    } else if (!track.isPlaying) {
-        startSingleTrack(track);
-    }
+    // The first Ctrl+Enter also starts the track, so its code applies immediately;
+    // on a track that is already playing it waits for the next downbeat.
+    const wasAlreadyPlaying = track.isPlaying;
+    if (!wasAlreadyPlaying) startSingleTrack(track);
 
     state.activeTrack = track;
 
