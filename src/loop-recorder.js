@@ -1,4 +1,4 @@
-import { ensureAudioCtx, ensureLoopRecorderWorklet } from './audio-context.js';
+import { ensureAudioCtx, ensureLoopRecorderWorklet, nextDownbeat } from './audio-context.js';
 import { state } from './state.js';
 import { addRecordedTrack } from './tracks.js';
 
@@ -6,12 +6,6 @@ const START_SAFETY_SECONDS = 0.25;
 
 function cycleDuration(bpm, beatsPerCycle) {
     return (60 / bpm) * beatsPerCycle;
-}
-
-// The worklet and playback engine derive their phase from currentTime, so this
-// is deliberately based on the AudioContext epoch rather than Date.now().
-function nextBoundary(now, duration, safety = 0) {
-    return Math.ceil((now + safety) / duration) * duration;
 }
 
 function recordingName() {
@@ -104,7 +98,7 @@ export function setupLoopRecorder({
         const now = state.audioCtx.currentTime;
         // Finishing never extends the length the user selected; it only
         // shortens a multi-bar take to the next safe boundary.
-        const endAt = Math.min(session.endAt, nextBoundary(now, session.barDuration, 0.03));
+        const endAt = Math.min(session.endAt, nextDownbeat(now + 0.03));
         const endFrame = Math.round(endAt * state.audioCtx.sampleRate);
         session.node.port.postMessage({ type: 'setEndFrame', endFrame });
         session.endAt = endAt;
@@ -170,7 +164,7 @@ export function setupLoopRecorder({
             const bpm = state.bpm;
             const beatsPerCycle = state.beatsPerCycle;
             const barDuration = cycleDuration(bpm, beatsPerCycle);
-            const startAt = nextBoundary(state.audioCtx.currentTime, barDuration, START_SAFETY_SECONDS);
+            const startAt = nextDownbeat(state.audioCtx.currentTime + START_SAFETY_SECONDS);
             const endAt = startAt + (bars * barDuration);
             source = state.audioCtx.createMediaStreamSource(stream);
             node = new AudioWorkletNode(state.audioCtx, 'loop-recorder-processor', {

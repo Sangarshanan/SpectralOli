@@ -7,6 +7,8 @@ const DEFAULT_SLICE_COUNT = 16;
  * @property {number} sliceIndex
  * @property {boolean} muted
  * @property {boolean} [reversed]
+ * @property {number} [duration]        Share of the slice's natural length the step lasts (default 1).
+ * @property {number} [speedMultiplier] Playback rate within the step (default 1).
  */
 
 /**
@@ -16,6 +18,8 @@ const DEFAULT_SLICE_COUNT = 16;
 /**
  * @typedef {(p: Pattern) => Pattern} Operation
  */
+
+const shorten = (step, n) => ({ ...step, duration: (step.duration ?? 1) / n });
 
 /**
  * Parse a slice-spec string into an array of index/range tokens.
@@ -96,24 +100,16 @@ function attachMethods(pattern) {
         value: function (n, op) { return wrap(this, every(n, op)(this)); },
         enumerable: false, writable: true, configurable: true
     });
-    Object.defineProperty(pattern, 'slow', {
+    // Chained onto a whole pattern, fast/slow change its length; inside at() they don't.
+    Object.defineProperty(pattern, 'fast', {
         value: function (mult = 2) {
-            const factor = Number(mult) || 1;
-            for (let i = 0; i < this.length; i++) {
-                this[i].speedMultiplier = (this[i].speedMultiplier || 1.0) / factor;
-            }
-            return this;
+            const factor = Math.abs(Number(mult)) || 1;
+            return attachMethods(fast(factor)(this).map(step => shorten(step, factor)));
         },
         enumerable: false, writable: true, configurable: true
     });
-    Object.defineProperty(pattern, 'fast', {
-        value: function (mult = 2) {
-            const factor = Number(mult) || 1;
-            for (let i = 0; i < this.length; i++) {
-                this[i].speedMultiplier = (this[i].speedMultiplier || 1.0) * factor;
-            }
-            return this;
-        },
+    Object.defineProperty(pattern, 'slow', {
+        value: function (mult = 2) { return this.fast(1 / (Number(mult) || 1)); },
         enumerable: false, writable: true, configurable: true
     });
 
@@ -178,6 +174,8 @@ export function seq(spec, bufferSliceCount) {
  * @returns {Operation}
  */
 export function at(spec, operation, prob = 1, rng = Math.random) {
+    // every() counts passes of the whole pattern, not of the targeted steps.
+    if (operation?.every) return every(operation.every.n, at(spec, operation.every.operation, prob, rng));
     return within(spec, operation, prob, rng);
 }
 
@@ -297,16 +295,8 @@ function within(spec, operation, prob = 1, rng = Math.random) {
  * @returns {Operation}
  */
 export function stutter(count) {
-    return (pattern) => {
-        if (count <= 0) return attachMethods([]);
-        const result = [];
-        for (const step of pattern) {
-            for (let i = 0; i < count; i++) {
-                result.push({ ...step });
-            }
-        }
-        return attachMethods(result);
-    };
+    const n = Math.max(1, Math.round(count) || 1);
+    return (pattern) => attachMethods(pattern.flatMap(step => Array.from({ length: n }, () => shorten(step, n))));
 }
 
 /**
@@ -357,16 +347,8 @@ export function silence() {
  * @returns {Operation}
  */
 export function repeat(n) {
-    return (pattern) => {
-        if (n <= 0) return attachMethods([]);
-        const result = [];
-        for (let i = 0; i < n; i++) {
-            for (const step of pattern) {
-                result.push({ ...step });
-            }
-        }
-        return attachMethods(result);
-    };
+    const count = Math.max(1, Math.round(n) || 1);
+    return (pattern) => attachMethods(Array.from({ length: count }, () => pattern.map(step => shorten(step, count))).flat());
 }
 
 /**
@@ -422,17 +404,15 @@ function bjorklund(hits, steps) {
     return [...a, ...b].flat();
 }
 /**
- * Palindrome mirror: plays the targeted block forward then backward
- * (without doubling the turnaround point), compressed into the same time window.
- * e.g. [A, B, C] → [A, B, C, B, A]
+ * Palindrome mirror: plays the targeted block forward then backward, each at half
+ * length so both fit the block's own time window.
+ * e.g. [A, B, C] → [A, B, C, C, B, A]
  * @returns {Operation}
  */
 export function mirror() {
     return (pattern) => {
         if (pattern.length <= 1) return attachMethods(pattern.map(s => ({ ...s })));
-        const forward = pattern.map(s => ({ ...s }));
-        const backward = [...pattern].reverse().slice(1).map(s => ({ ...s }));
-        return attachMethods([...forward, ...backward]);
+        return attachMethods([...pattern, ...[...pattern].reverse()].map(step => shorten(step, 2)));
     };
 }
 
@@ -449,7 +429,7 @@ export function mirror() {
  * @returns {Operation}
  */
 export function every(n, operation) {
-    return (pattern) => {
+    const apply = (pattern) => {
         const cycles = Math.max(1, Math.round(n));
         const result = [];
         for (let i = 0; i < cycles - 1; i++) {
@@ -459,24 +439,22 @@ export function every(n, operation) {
         for (const step of operated) result.push({ ...step });
         return attachMethods(result);
     };
+    apply.every = { n, operation };
+    return apply;
+}
+
+/**
+ * Changes playback speed (and pitch) inside each step's own time slot: fast(2) plays
+ * the slice twice at double speed, slow(2) plays its first half at half speed.
+ */
+export function fast(mult = 2) {
+    const factor = Math.abs(Number(mult)) || 1;
+    return (pattern) => attachMethods(pattern.map(step => ({
+        ...step,
+        speedMultiplier: (step.speedMultiplier ?? 1) * factor
+    })));
 }
 
 export function slow(mult = 2) {
-    return (pat) => {
-        const factor = Number(mult) || 1;
-        return attachMethods(pat.map(step => ({
-            ...step,
-            speedMultiplier: (step.speedMultiplier || 1.0) / factor
-        })));
-    };
-}
-
-export function fast(mult = 2) {
-    return (pat) => {
-        const factor = Number(mult) || 1;
-        return attachMethods(pat.map(step => ({
-            ...step,
-            speedMultiplier: (step.speedMultiplier || 1.0) * factor
-        })));
-    };
+    return fast(1 / (Number(mult) || 1));
 }

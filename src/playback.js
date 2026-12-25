@@ -2,6 +2,7 @@ import { playBtn, trackNavigator } from './dom.js';
 import { state } from './state.js';
 import { drawLoop } from './spectrogram.js';
 import { CLOCK_DEFAULTS } from './dsl.js';
+import { beatAt, nextDownbeat } from './audio-context.js';
 
 // Clock: a track spans its own musical length (loopBeats) instead of the global
 // beatsPerCycle, so multi-bar loops play at their true tempo, and retempoing is
@@ -14,7 +15,23 @@ export function sendClockToWorklet(track) {
         bpm: state.bpm,
         beatsPerCycle: state.beatsPerCycle,
         loopBeats: track.loopBeats ?? null,
+        anchorBeat: state.anchorBeat,
+        anchorTime: state.anchorTime,
     });
+}
+
+// Tempo changes take effect on the next downbeat, where the beat count carries on
+// at the new rate — so every track changes together and nothing jumps.
+export function setClock(bpm, beatsPerCycle) {
+    const now = state.audioCtx?.currentTime ?? 0;
+    if (state.anchorTime <= now) {
+        const time = nextDownbeat(now + 0.05);
+        state.anchorBeat = Math.round(beatAt(time));
+        state.anchorTime = time;
+    }
+    state.bpm = bpm;
+    state.beatsPerCycle = beatsPerCycle;
+    for (const track of state.tracks.values()) sendClockToWorklet(track);
 }
 
 // Pushes a compiled DSL result to a track's worklet — shared by applyTrackCode

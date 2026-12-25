@@ -64,7 +64,7 @@ const completions = [
     snippetCompletion('euclid(${1:k}, ${2:n}, ${3:offset})', { label: 'euclid', detail: 'Euclidean rhythm generator', type: 'function', info: 'euclid(k, n, [offset]) - offset rotates the pattern' }),
     snippetCompletion('shuffle()', { label: 'shuffle', detail: 'Randomize step order', type: 'function', info: 'shuffle([rng])' }),
     snippetCompletion('repeat(${1:2})', { label: 'repeat', detail: 'Loop targeted block', type: 'function', info: 'repeat(n)' }),
-    snippetCompletion('mirror()', { label: 'mirror', detail: 'Append mirrored copy', type: 'function', info: 'mirror()' })
+    snippetCompletion('mirror()', { label: 'mirror', detail: 'Play forwards, then in reverse order', type: 'function', info: 'mirror()' })
 ];
 
 // Descending boost keeps numeric order — CodeMirror otherwise sorts labels as strings.
