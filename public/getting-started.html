@@ -189,6 +189,8 @@ syntax using colons, similar to Python list indexing:
                 Target specific steps using <code>.at(spec, op, prob)</code> where `spec` selects
                 the target slices, `op` is the operation and `prob` is the probability of that operation being
                 applied at every loop iteration, We can also chain multiple transformations directly with a dot.
+                Operations fit inside the slices they target, so the loop keeps its length and stays in sync.
+                Only <code>.fast()</code> and <code>.slow()</code> chained onto the whole sequence change its length.
             </p>
             <table>
                 <thead>
@@ -200,7 +202,7 @@ syntax using colons, similar to Python list indexing:
                 <tbody>
                     <tr>
                         <td><code>stutter(n)</code></td>
-                        <td>Repeat each slice <code>n</code> times.</td>
+                        <td>Repeat the start of each slice <code>n</code> times.</td>
                     </tr>
                     <tr>
                         <td><code>fast(multiplier)</code></td>
@@ -233,7 +235,7 @@ syntax using colons, similar to Python list indexing:
                     </tr>
                     <tr>
                         <td><code>mirror()</code></td>
-                        <td>Append a reversed copy of the sequence.</td>
+                        <td>Play the slices forwards, then in reverse order.</td>
                     </tr>
                 </tbody>
             </table>

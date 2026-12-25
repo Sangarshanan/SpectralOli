@@ -80,7 +80,7 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
         // can map transport phase straight to a step and keeps no running
         // position of its own (no drift, nothing to reset, always in sync).
         this.seqBounds   = null;
-        this.seqNaturalSamples = 0; // pattern length at the slices' original rate
+        this.seqRepeatsPerLoop = 1;
 
         // Quantised evaluation: a pending DSL update waits here until the next
         // downbeat before being applied, so live edits
@@ -198,7 +198,7 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
                 this.seqBounds = null;
             } else if (event.data.type === 'updateSeq') {
                 this.seqIndices = event.data.indices ?? null;
-                this._rebuildSeqBounds();
+                this.seqBounds = null;
             } else if (event.data.type === 'setPendingUpdate') {
                 // The actual payload is stored on track.pendingCompiledDSL in
                 // the main thread. The worklet only needs a truthy flag here so
@@ -208,51 +208,28 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
         };
     }
 
-    // Lay the pattern out across exactly one clock cycle. A step's share is its
-    // slice's natural length scaled by 1/speedMultiplier, so an untransformed
-    // seq() reproduces the source's own groove — onset-detected slices are
-    // deliberately unequal, and that inequality *is* the rhythm. fast(2) then
-    // takes half the room it otherwise would, slow(2) twice, and the pattern as
-    // a whole still spans one cycle so tempo moves every step together.
+    // Lay the pattern out as normalized step boundaries. A step lasts its slice's natural
+    // length times `duration`, so an untransformed seq() reproduces the source's own
+    // groove — onset-detected slices are deliberately unequal, and that inequality *is*
+    // the rhythm.
     _rebuildSeqBounds() {
-        const pattern = this.seqIndices;
-        if (!pattern || pattern.length === 0) {
-            this.seqBounds = null;
-            this.seqNaturalSamples = 0;
-            return;
+        // Without a slicing directive seq() counts 16 equal slices (DEFAULT_SLICE_COUNT).
+        if (!this.slices || this.slices.length === 0) {
+            const chunk = this.sourceBuffer.length / 16;
+            this.slices = Array.from({ length: 16 }, (_, i) => ({ start: Math.floor(i * chunk), end: Math.floor((i + 1) * chunk) }));
         }
 
-        const hasSlices = !!(this.slices && this.slices.length > 0);
-        const bounds = new Float64Array(pattern.length + 1);
-        let total = 0;
-        for (let i = 0; i < pattern.length; i++) {
-            const item  = pattern[i];
-            const isObj = typeof item === 'object' && item !== null;
-            const speed = (isObj && item.speedMultiplier > 0) ? item.speedMultiplier : 1.0;
+        const bounds = new Float64Array(this.seqIndices.length + 1);
+        this.seqIndices.forEach((step, i) => {
+            const sl = this.slices[Math.min(step.sliceIndex, this.slices.length - 1)];
+            bounds[i + 1] = bounds[i] + Math.max(1, sl.end - sl.start) * (step.duration ?? 1);
+        });
 
-            let natural = 1;
-            if (hasSlices) {
-                const idx = Math.min(isObj ? item.sliceIndex : item, this.slices.length - 1);
-                const sl  = this.slices[idx];
-                if (sl && sl.end > sl.start) natural = sl.end - sl.start;
-            }
-
-            total += natural / speed;
-            bounds[i + 1] = total;
-        }
-        for (let i = 1; i <= pattern.length; i++) bounds[i] /= total;
-
-        this.seqBounds = bounds;
-        // Length in samples the pattern would occupy at its original rate.
-        this.seqNaturalSamples = hasSlices ? total : 0;
-    }
-
-    // Pattern repeats per loop. Slices play at the same tempo-snapped rate as the
-    // plain loop, so a pattern covering the whole buffer repeats once per loop and a
-    // shorter/longer one repeats faster/slower in proportion.
-    _seqRepeatsPerLoop() {
-        if (!this.seqNaturalSamples) return 1;
-        return this.sourceBuffer.length / this.seqNaturalSamples;
+        // Slices play at the same tempo-snapped rate as the plain loop, so a pattern
+        // covering the whole buffer repeats once per loop, a shorter one more often.
+        const total = bounds[bounds.length - 1];
+        this.seqRepeatsPerLoop = this.sourceBuffer.length / total;
+        this.seqBounds = bounds.map(b => b / total);
     }
 
     // Largest step index whose boundary is at or before phase (phase in [0,1)).
@@ -300,25 +277,8 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
         const beat = anchorBeat + (currentTime - anchorTime) * bpm / 60;
         const { speedMultiplier = 1.0, isReversed = false } = this.clockMod || {};
 
-        // When seq() is active but no manual slices have been detected,
-        // synthesise equal-width slices from the source buffer so seq()
-        // always has something to play regardless of prior slice detection.
-        if (this.seqIndices && this.seqIndices.length > 0 && (!this.slices || this.slices.length === 0)) {
-            const N = this.seqIndices.length;
-            const total = this.sourceBuffer.length;
-            const chunk = Math.floor(total / N);
-            this.slices = [];
-            for (let s = 0; s < N; s++) {
-                this.slices.push({ start: s * chunk, end: s === N - 1 ? total : (s + 1) * chunk });
-            }
-        }
-
-        // Guard against a pattern arriving without its layout (defensive: the
-        // sequencer reads seqBounds every sample and must never see it stale).
-        if (this.seqIndices && this.seqIndices.length > 0 &&
-            (!this.seqBounds || this.seqBounds.length !== this.seqIndices.length + 1)) {
-            this._rebuildSeqBounds();
-        }
+        const isSeq = this.seqIndices && this.seqIndices.length > 0;
+        if (isSeq && !this.seqBounds) this._rebuildSeqBounds();
 
         // Ask the main thread to flush a pending DSL update on the global downbeat.
         const cycle = Math.floor(beat / beatsPerCycle);
@@ -328,10 +288,9 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
         }
         this._prevCycle = cycle;
 
-        const isSeq = this.seqIndices && this.seqIndices.length > 0;
         // A reversed plain loop runs backwards; a reversed seq() reverses each slice instead.
         const repeatsPerBeat = speedMultiplier / (loopBeats > 0 ? loopBeats : beatsPerCycle)
-            * (isSeq ? this._seqRepeatsPerLoop() : isReversed ? -1 : 1);
+            * (isSeq ? this.seqRepeatsPerLoop : isReversed ? -1 : 1);
         // The nudge stops rounding from repeating/skipping samples at exactly natural speed.
         const startPhase = beat * repeatsPerBeat + 1e-9;
         const phaseInc = repeatsPerBeat * bpm / 60 / sampleRate;
@@ -350,21 +309,16 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
                 // Progress through the current step, 0 → 1
                 const withinStep = stepSpan > 0 ? (phase - stepStart) / stepSpan : 0;
 
-                const stepItem = this.seqIndices[stepIdx];
-                const isObj    = typeof stepItem === 'object' && stepItem !== null;
-                const sliceIdx = Math.min(isObj ? stepItem.sliceIndex : stepItem, this.slices.length - 1);
-                const sl       = this.slices[sliceIdx];
-                const slLen    = sl ? sl.end - sl.start : 0;
-                const isMuted  = isObj ? stepItem.muted : false;
+                const step  = this.seqIndices[stepIdx];
+                const sl    = this.slices[Math.min(step.sliceIndex, this.slices.length - 1)];
+                const slLen = sl.end - sl.start;
                 // Per-step reversed (from reverse() op) OR global clockMod rev()
-                const isRev    = (isObj ? stepItem.reversed : false) || isReversed;
+                const isRev = step.reversed || isReversed;
 
-                if (slLen > 0 && !isMuted) {
-                    // Fit the whole slice into its slot, whatever the tempo.
-                    // Rate follows tempo, so slices repitch as BPM changes.
-                    let off = Math.floor(withinStep * slLen);
-                    if (off < 0) off = 0;
-                    else if (off >= slLen) off = slLen - 1;
+                if (slLen > 0 && !step.muted) {
+                    // Rate follows tempo, so slices repitch as BPM changes. A step shorter
+                    // than its slice cuts it off; a faster one starts the slice again.
+                    const off = Math.floor(withinStep * slLen * (step.duration ?? 1) * (step.speedMultiplier ?? 1)) % slLen;
                     const sampleOffset = isRev ? (slLen - 1 - off) : off;
                     sample = this.sourceBuffer[sl.start + sampleOffset];
                 } else {

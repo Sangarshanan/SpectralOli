@@ -82,7 +82,7 @@ export const SUGGESTION_GROUPS = {
         [
             { label: 'shuffle()', insert: 'shuffle()', tooltip: 'shuffle([rng]) - Randomize step order', isModifier: true, domain: 'time' },
             { label: 'repeat()', insert: 'repeat(2)', tooltip: 'repeat(n) - Loop targeted block', isModifier: true, domain: 'time' },
-            { label: 'mirror()', insert: 'mirror()', tooltip: 'mirror() - Append mirrored copy', isModifier: true, domain: 'time' }
+            { label: 'mirror()', insert: 'mirror()', tooltip: 'mirror() - Play block forwards, then in reverse order', isModifier: true, domain: 'time' }
         ]
     ]
 };
