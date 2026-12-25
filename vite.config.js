@@ -1,6 +1,5 @@
 import { defineConfig, loadEnv } from 'vite';
-
-const FREESOUND_API_BASE = 'https://freesound.org/apiv2';
+import { FREESOUND_API_BASE, fetchFreesoundJson, isAllowedFreesoundUrl } from './api/freesound/_shared.js';
 
 function json(res, statusCode, payload) {
     res.statusCode = statusCode;
@@ -12,62 +11,6 @@ function text(res, statusCode, payload) {
     res.statusCode = statusCode;
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.end(payload);
-}
-
-function normalizeRequestedUrl(value) {
-    const raw = String(value ?? '')
-        .trim()
-        .replace(/^\d+\.\s+/, '')
-        .replace(/^['"]|['"]$/g, '');
-
-    if (/^https?%3A/i.test(raw)) {
-        try {
-            return decodeURIComponent(raw);
-        } catch {
-            return raw;
-        }
-    }
-
-    return raw;
-}
-
-async function fetchFreesoundJson(url, apiKey) {
-    const resp = await fetch(url, {
-        headers: { Authorization: `Token ${apiKey}` },
-    });
-
-    const contentType = resp.headers.get('content-type') || '';
-    if (!resp.ok) {
-        const body = await resp.text();
-        throw new Error(`${resp.status} ${body.slice(0, 200)}`);
-    }
-
-    if (!contentType.includes('application/json')) {
-        const body = await resp.text();
-        throw new Error(`Unexpected content-type: ${contentType} ${body.slice(0, 120)}`);
-    }
-
-    return resp.json();
-}
-
-function isFreesoundHost(hostname) {
-    return hostname === 'freesound.org' || hostname.endsWith('.freesound.org');
-}
-
-function isAllowedFreesoundUrl(value) {
-    try {
-        const url = new URL(value);
-        const isHttp = url.protocol === 'http:' || url.protocol === 'https:';
-        if (!isHttp || !isFreesoundHost(url.hostname)) return false;
-
-        return (
-            url.pathname.startsWith('/apiv2/') ||
-            url.pathname.startsWith('/data/previews/') ||
-            url.pathname.startsWith('/previews/')
-        );
-    } catch {
-        return false;
-    }
 }
 
 export default defineConfig(({ mode }) => {
@@ -86,9 +29,8 @@ export default defineConfig(({ mode }) => {
                                 return;
                             }
 
-                            const url = new URL(req.url, 'http://localhost');
-                            const query = new URLSearchParams(url.search);
-                            const endpoint = `${FREESOUND_API_BASE}/search/text/?${query.toString()}`;
+                            const { search } = new URL(req.url, 'http://localhost');
+                            const endpoint = `${FREESOUND_API_BASE}/search/text/${search}`;
                             const data = await fetchFreesoundJson(endpoint, apiKey);
                             json(res, 200, data);
                         } catch (err) {
@@ -104,8 +46,8 @@ export default defineConfig(({ mode }) => {
                             }
 
                             const url = new URL(req.url, 'http://localhost');
-                            const targetUrl = normalizeRequestedUrl(url.searchParams.get('url'));
-                            if (!targetUrl || !isAllowedFreesoundUrl(targetUrl)) {
+                            const targetUrl = url.searchParams.get('url');
+                            if (!isAllowedFreesoundUrl(targetUrl)) {
                                 json(res, 400, { error: 'Invalid pagination URL' });
                                 return;
                             }
@@ -120,8 +62,8 @@ export default defineConfig(({ mode }) => {
                     server.middlewares.use('/api/freesound/preview', async (req, res) => {
                         try {
                             const url = new URL(req.url, 'http://localhost');
-                            const targetUrl = normalizeRequestedUrl(url.searchParams.get('url'));
-                            if (!targetUrl || !isAllowedFreesoundUrl(targetUrl)) {
+                            const targetUrl = url.searchParams.get('url');
+                            if (!isAllowedFreesoundUrl(targetUrl)) {
                                 text(res, 400, 'Invalid preview URL');
                                 return;
                             }

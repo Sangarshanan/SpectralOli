@@ -2,29 +2,13 @@ import { UI_BANDS, TRACK_SPEC_W } from './constants.js';
 import { state } from './state.js';
 import { ensureAudioCtx, deriveLoopBeats } from './audio-context.js';
 import { tryCompileDSL } from './dsl.js';
-import { drawTrackWaveform } from './waveform.js';
+import { drawTrackWaveform, sendLoopPointsToWorklet } from './waveform.js';
 import { updatePlayButton, updateNavigator, scrollToTrack } from './navigator.js';
 import { updateMuteSolo, sendClockToWorklet, sendCompiledDSLToWorklet, startSingleTrack, stopAllTracks } from './playback.js';
 
 // Note: buildTrackDOM / applyTrackCode are imported from track-dom.js, which in turn
 import { buildTrackDOM, unobserveTrackLane } from './track-dom.js';
 import { setTrackCode } from './code-editor.js';
-
-// Worklet buffer helpers
-
-function sendBufferToWorklet(track) {
-    const rawData = track.audioBuffer.getChannelData(0);
-    const copy = new Float32Array(rawData);
-    track.workletNode.port.postMessage(
-        {
-            type: 'setBuffer',
-            buffer: copy.buffer,
-            loopStart: Math.floor(track.loopStartRatio * rawData.length),
-            loopEnd: Math.floor(track.loopEndRatio * rawData.length),
-        },
-        [copy.buffer]
-    );
-}
 
 // Track creation
 
@@ -76,12 +60,8 @@ export async function createTrack(audioBuffer, name, initialVolume = 1, license 
     const track = {
         id,
         name: name || 'untitled',
-        license: license || null,
+        license,
         audioBuffer,
-        // Pristine decode, never mutated. Tempo adaptation is derived from this
-        // so repeated BPM changes can't stack transformations on each other.
-        originalBuffer: audioBuffer,
-        sourceBpm: null,
         loopBeats: null,
         workletNode,
         gainNode,
@@ -94,44 +74,25 @@ export async function createTrack(audioBuffer, name, initialVolume = 1, license 
         visHead: 0,
         visPreData,
         visPostData,
-        vizMaxPre: 1,
-        vizMax: 1,
-        el: null,
-        waveCanvas: null, waveCtx: null,
-        preCanvas: null, preCtx: null,
-        postCanvas: null, postCtx: null,
-        overlaySvg: null,
-        preImgData: null, prePixels32: null,
-        postImgData: null, postPixels32: null,
-        codeView: null,
-        nameInput: null,
-        errorSpan: null,
         dragging: null,
-        currentAst: null,
-        svgDrag: null,
         collapsed: false,
         clockMod: null,
         isPlaying: false,
         slices: null,
-        lastAppliedSliceKey: null,
         activeSliceIndices: null,
         pendingCompiledDSL: null,  // compiled DSL payload waiting for the next downbeat
     };
 
     state.tracks.set(id, track);
 
-    sendBufferToWorklet(track);
+    const { buffer } = new Float32Array(audioBuffer.getChannelData(0));
+    workletNode.port.postMessage({ type: 'setBuffer', buffer }, [buffer]);
+    sendLoopPointsToWorklet(track);
     sendClockToWorklet(track);
     buildTrackDOM(track);
     drawTrackWaveform(track);
     updatePlayButton();
-    if (state.tracks.size === 1) {
-        setMasterTrack(id);
-    } else {
-        updateNavigator();
-    }
-
-
+    updateNavigator();
 
     return track;
 }
@@ -147,7 +108,7 @@ export function removeTrack(id) {
     track.gainNode.disconnect();
 
     unobserveTrackLane(track);
-    if (track.el && track.el.parentNode) track.el.parentNode.removeChild(track.el);
+    track.el.remove();
 
     state.tracks.delete(id);
     if (![...state.tracks.values()].some(t => t.isPlaying)) stopAllTracks();
@@ -171,25 +132,15 @@ export async function duplicateTrack(sourceTrackId) {
     }
 
     const newTrack = await createTrack(src.audioBuffer, `${baseName} (${copyNum})`, 1, src.license);
-    if (!newTrack) return;
-
-    newTrack.originalBuffer = src.originalBuffer;
-    newTrack.sourceBpm = src.sourceBpm;
     newTrack.loopBeats = src.loopBeats;
     sendClockToWorklet(newTrack);
 
     newTrack.loopStartRatio = src.loopStartRatio;
     newTrack.loopEndRatio = src.loopEndRatio;
-    newTrack.lastAppliedSliceKey = src.lastAppliedSliceKey ?? null;
-    newTrack.activeSliceIndices = src.activeSliceIndices ? new Set(src.activeSliceIndices) : null;
+    newTrack.activeSliceIndices = src.activeSliceIndices;
     if (src.slices) newTrack.slices = src.slices.map(s => ({ ...s }));
     drawTrackWaveform(newTrack);
-
-    newTrack.workletNode.port.postMessage({
-        type: 'updateLoopPoints',
-        loopStart: Math.floor(newTrack.loopStartRatio * newTrack.audioBuffer.length),
-        loopEnd: Math.floor(newTrack.loopEndRatio * newTrack.audioBuffer.length),
-    });
+    sendLoopPointsToWorklet(newTrack);
 
     if (src.code) {
         setTrackCode(newTrack.codeView, src.code);
@@ -218,27 +169,23 @@ export async function addTrackFromArrayBuffer(rawArrayBuffer, trackName, sourceB
     // baked into the samples here — so loading at 60 BPM then switching to 80
     // sounds identical to loading at 80 directly.
     const track = await createTrack(buffer, trackName, IMPORT_DEFAULT_VOLUME, license);
-    if (sourceBpm && sourceBpm > 0) {
-        track.sourceBpm = sourceBpm;
+    if (sourceBpm > 0) {
         track.loopBeats = deriveLoopBeats(buffer.duration, sourceBpm);
         sendClockToWorklet(track);
     }
 
     // Do not automatically start playback when a new loop is added.
     scrollToTrack(track.id);
-    return track;
 }
 
 // Recorded loops already have an exact musical length, unlike uploaded files
 // whose tempo may be unknown. Keep this entry point separate so recording can
 // join a running transport immediately without changing import behaviour.
-export async function addRecordedTrack(audioBuffer, trackName, loopBeats, sourceBpm, startPlaying = false) {
+export async function addRecordedTrack(audioBuffer, trackName, loopBeats, startPlaying) {
     const track = await createTrack(audioBuffer, trackName, IMPORT_DEFAULT_VOLUME);
-    track.sourceBpm = sourceBpm;
     track.loopBeats = loopBeats;
     sendClockToWorklet(track);
 
     if (startPlaying) startSingleTrack(track);
     scrollToTrack(track.id);
-    return track;
 }

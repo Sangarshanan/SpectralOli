@@ -1,4 +1,4 @@
-import { trackNavigator, navCount } from './dom.js';
+import { playBtn, trackNavigator, navCount } from './dom.js';
 import { state } from './state.js';
 
 // Collapse / Expand
@@ -11,8 +11,7 @@ export function toggleCollapse(track) {
 // Play button enabled state
 
 export function updatePlayButton() {
-    const playBtn = document.getElementById('playBtn');
-    if (playBtn) playBtn.disabled = state.tracks.size === 0;
+    playBtn.disabled = state.tracks.size === 0;
 }
 
 // Track navigator pills
@@ -38,18 +37,15 @@ export function updateNavigator() {
 
 export function scrollToTrack(id) {
     const track = state.tracks.get(id);
-    if (!track || !track.el) return;
-
+    if (!track) return;
     if (track.collapsed) toggleCollapse(track);
-
     track.el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    selectTrack(id);
+}
 
+export function selectTrack(id) {
     state.selectedTrackId = id;
-
-    state.tracks.forEach(t => {
-        if (t.el) t.el.classList.toggle('active-lane', t.id === id);
-    });
-
+    state.tracks.forEach(t => t.el.classList.toggle('active-lane', t.id === id));
     trackNavigator.querySelectorAll('.nav-pill').forEach(p => {
         p.classList.toggle('active', p.dataset.trackId === id);
     });

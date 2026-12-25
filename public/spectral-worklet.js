@@ -59,8 +59,7 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
         this._renderBatch = [];
         this._renderBatchSize = 3;
 
-        this.userFunc = (mag, freq, time, x, y, tRel, fRel) => mag;
-        this.requiresCanvasPool = false;
+        this.userFunc = (mag) => mag;
         this.eval2D = false;
 
         // Spectral granulator state (null when inactive)
@@ -90,11 +89,10 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
 
         // General frame-level parameter system.
         // Any method with dynamic arguments registers its expressions here;
-        // _evalParams() compiles and evaluates them all once per STFT frame.
-        // To add a new method: populate _paramExprs/_paramFuncs (and optionally
+        // _evalParams() evaluates them all once per STFT frame.
+        // To add a new method: populate _paramFuncs (and optionally
         // _paramRanges to clamp outside the default [0,1]) in its message
         // handler, then read from _paramVals in performSTFT.
-        this._paramExprs  = {};   // name → raw expression string (for change detection)
         this._paramFuncs  = {};   // name → compiled function(time) → number
         this._paramVals   = {};   // name → clamped value for current frame
         this._paramRanges = {};   // name → [min, max] clamp range (default [0,1])
@@ -108,39 +106,27 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
             if (event.data.type === 'updateCode') {
                 try {
                     this.userFunc = new Function('mag', 'freq', 'time', 'x', 'y', 'tRel', 'fRel', `return ${event.data.code};`);
-                    this.requiresCanvasPool = !!event.data.requiresCanvasPool || /\b(?:x|y|tRel|fRel)\b/.test(event.data.code || '');
-                    this.eval2D = !!event.data.eval2D || /\b(?:x|y|tRel|fRel)\b/.test(event.data.code || '');
-                } catch (e) {}
+                    this.eval2D = /\b(?:x|y|tRel|fRel)\b/.test(event.data.code);
+                } catch {}
             } else if (event.data.type === 'updateBlur') {
-                const freqExpr = String(event.data.freqAmt ?? '0');
-                const timeExpr = String(event.data.timeAmt ?? '0');
-                const mixExpr  = String(event.data.mix ?? '1');
-                if (freqExpr !== this._paramExprs.blurFreq ||
-                    timeExpr !== this._paramExprs.blurTime ||
-                    mixExpr  !== this._paramExprs.blurMix) {
-                    this._paramExprs.blurFreq = freqExpr;
-                    this._paramExprs.blurTime = timeExpr;
-                    this._paramExprs.blurMix  = mixExpr;
-                    this._paramFuncs.blurFreq = SpectralCoderProcessor._compileExpr(freqExpr);
-                    this._paramFuncs.blurTime = SpectralCoderProcessor._compileExpr(timeExpr);
-                    this._paramFuncs.blurMix  = SpectralCoderProcessor._compileExpr(mixExpr);
+                const { freqAmt, timeAmt, mix } = event.data;
+                const blurKey = [freqAmt, timeAmt, mix].join();
+                if (blurKey !== this._blurKey) {
+                    this._blurKey = blurKey;
+                    this._paramFuncs.blurFreq = SpectralCoderProcessor._compileExpr(freqAmt);
+                    this._paramFuncs.blurTime = SpectralCoderProcessor._compileExpr(timeAmt);
+                    this._paramFuncs.blurMix  = SpectralCoderProcessor._compileExpr(mix);
                     this._paramRanges.blurFreq = [0, 1];
                     this._paramRanges.blurTime = [0, 0.99];
                     this._paramRanges.blurMix  = [0, 1];
                     this.prevMags.fill(0);
                 }
             } else if (event.data.type === 'updateFFT') {
-                const size = Math.round(Number(event.data.size)) || 1024;
-                const isPow2 = size > 0 && (size & (size - 1)) === 0;
-                if (isPow2 && size >= 256 && size <= 8192 && size !== this.fftSize) {
-                    this._initFFT(size);
-                }
+                if (event.data.size !== this.fftSize) this._initFFT(event.data.size); // already validated by the DSL
             } else if (Object.prototype.hasOwnProperty.call(CANVAS_EFFECT_PARAMS, event.data.type)) {
                 this._updateCanvasEffect(CANVAS_EFFECT_PARAMS[event.data.type], event.data.params);
             } else if (event.data.type === 'setBuffer') {
                 this.sourceBuffer = new Float32Array(event.data.buffer);
-                this.loopStart = event.data.loopStart;
-                this.loopEnd = event.data.loopEnd;
                 this._restartSTFT();
             } else if (event.data.type === 'updateLoopPoints') {
                 this.loopStart = event.data.loopStart;
@@ -159,29 +145,18 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
                 if (!p) {
                     this.gran = null;
                 } else {
-                    const numBins = this.fftSize / 2 + 1;
                     const framesPerSecond = sampleRate / this.hopSize;
-                    const poolFrames      = Math.max(4, Math.round(Number(p.poolSize) * framesPerSecond));
-                    const grainPeriodFrames = Math.max(1, Math.round(Number(p.grainRate) / 1000 * framesPerSecond));
-                    const needsNewPool = !this.gran || this.gran.poolFrames !== poolFrames;
-                    if (needsNewPool) {
-                        this.gran = {
-                            pool:             new Float32Array(poolFrames * numBins),
-                            poolFrames,
-                            writeIdx:         0,
-                            grainReadIdx:     0,
-                            grainPhase:       0,
-                            grainPeriodFrames,
-                            scatter:          Math.max(0, Math.min(1, Number(p.scatter))),
-                            mix:              Math.max(0, Math.min(1, Number(p.mix ?? p.density))),
-                            frozen:           Boolean(Number(p.freeze)),
-                        };
-                    } else {
-                        this.gran.grainPeriodFrames = grainPeriodFrames;
-                        this.gran.scatter = Math.max(0, Math.min(1, Number(p.scatter)));
-                        this.gran.mix     = Math.max(0, Math.min(1, Number(p.mix ?? p.density)));
-                        this.gran.frozen  = Boolean(Number(p.freeze));
-                    }
+                    const poolFrames = Math.max(4, Math.round(2 * framesPerSecond)); // the last 2 s
+                    this.gran ??= {
+                        pool: new Float32Array(poolFrames * (this.fftSize / 2 + 1)),
+                        poolFrames,
+                        writeIdx: 0,
+                        grainReadIdx: 0,
+                        grainPhase: 0,
+                        grainPeriodFrames: Math.max(1, Math.round(0.08 * framesPerSecond)), // 80 ms
+                    };
+                    this.gran.scatter = Math.max(0, Math.min(1, Number(p.scatter)));
+                    this.gran.mix = Math.max(0, Math.min(1, Number(p.mix)));
                 }
             } else if (event.data.type === 'play') {
                 this.playing = true;
@@ -189,11 +164,11 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
             } else if (event.data.type === 'stop') {
                 this.playing = false;
             } else if (event.data.type === 'updateSlices') {
-                this.slices = event.data.slices ?? null;
+                this.slices = event.data.slices;
                 // Step widths follow slice lengths, so the layout is now stale.
                 this.seqBounds = null;
             } else if (event.data.type === 'updateSeq') {
-                this.seqIndices = event.data.indices ?? null;
+                this.seqIndices = event.data.indices;
                 this.seqBounds = null;
             } else if (event.data.type === 'setPendingUpdate') {
                 // The actual payload is stored on track.pendingCompiledDSL in
@@ -241,19 +216,11 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
         return lo;
     }
 
-    process(inputs, outputs, parameters) {
+    process(_, outputs) {
         const output = outputs[0][0];
 
-        if (!this.sourceBuffer || !this.playing || !this.clock) {
-            if (output) output.fill(0);
-            return true;
-        }
-
-        const loopLen = this.loopEnd - this.loopStart;
-        if (loopLen <= 0) {
-            if (output) output.fill(0);
-            return true;
-        }
+        // Outputs start out silent, so there is nothing to clear.
+        if (!this.sourceBuffer || !this.playing || !this.clock || this.loopEnd <= this.loopStart) return true;
 
         // Sound leaves the STFT one window after it goes in, so read the loop that far
         // ahead: every track is then heard on the clock, whatever its fft size.
@@ -341,14 +308,8 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
                 }
             } else {
                 // ─ Plain loop (respects loopStart/loopEnd gate) ─
-                let sampleIndex = Math.floor(phase * this.sourceBuffer.length);
-                sampleIndex = Math.max(0, Math.min(sampleIndex, this.sourceBuffer.length - 1));
-
-                if (sampleIndex < this.loopStart || sampleIndex >= this.loopEnd) {
-                    sample = 0.0;
-                } else {
-                    sample = this.sourceBuffer[sampleIndex];
-                }
+                const index = Math.min(Math.floor(phase * this.sourceBuffer.length), this.sourceBuffer.length - 1);
+                sample = index < this.loopStart || index >= this.loopEnd ? 0 : this.sourceBuffer[index];
             }
 
             this.inputBuffer[this.inputWriteIndex++] = sample;
@@ -382,8 +343,7 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
         //   C3. Temporal blur  (IIR mix with previous frame)
         //   C4. Write complex output using final mags + original phases
         const numBins = this.fftSize / 2 + 1;
-        const frameTime = currentTime;
-        this._evalParams(frameTime);
+        this._evalParams(currentTime);
         const freqAmt = this._paramVals.blurFreq ?? 0;
         const timeAmt = this._paramVals.blurTime ?? 0;
         const blurMix = this._paramVals.blurMix ?? 1;
@@ -397,7 +357,7 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
             let mag = origMag;
             const freq = k * sampleRate / this.fftSize;
             if (!this.eval2D) {
-                try { mag = this.userFunc(mag, freq, currentTime, 1.0, numBins > 1 ? k / (numBins - 1) : 0, 1.0, numBins > 1 ? k / (numBins - 1) : 0); } catch(e) {}
+                try { mag = this.userFunc(mag, freq, currentTime, 1.0, numBins > 1 ? k / (numBins - 1) : 0, 1.0, numBins > 1 ? k / (numBins - 1) : 0); } catch {}
             }
             if (!isFinite(mag) || mag < 0) mag = 0;
             this.modMags[k] = mag;
@@ -409,12 +369,8 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
         // C1.5. Spectral granulation
         if (this.gran) {
             const g = this.gran;
-            // Write current frame into pool unless frozen
-            if (!g.frozen) {
-                const base = g.writeIdx * numBins;
-                for (let k = 0; k < numBins; k++) g.pool[base + k] = this.modMags[k];
-                g.writeIdx = (g.writeIdx + 1) % g.poolFrames;
-            }
+            g.pool.set(this.modMags, g.writeIdx * numBins);
+            g.writeIdx = (g.writeIdx + 1) % g.poolFrames;
             // Advance grain phase; pick a new grain position when period elapses
             g.grainPhase++;
             if (g.grainPhase >= g.grainPeriodFrames) {
@@ -438,7 +394,7 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
         if (this.scaleFx || this.rotateFx || this.skewFx || this.transposeFx || this.eval2D) {
             const cv = this.canvas;
             const wBase = cv.writeIdx * numBins;
-            for (let k = 0; k < numBins; k++) cv.pool[wBase + k] = this.modMags[k];
+            cv.pool.set(this.modMags, wBase);
 
             if (this.eval2D) {
                 for (let m = 0; m < cv.poolFrames; m++) {
@@ -449,7 +405,7 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
                         const y = numBins > 1 ? k / (numBins - 1) : 0;
                         const freq = k * sampleRate / this.fftSize;
                         let mag = cv.pool[rowBase + k];
-                        try { mag = this.userFunc(mag, freq, currentTime, x, y, x, y); } catch(e) {}
+                        try { mag = this.userFunc(mag, freq, currentTime, x, y, x, y); } catch {}
                         if (!isFinite(mag) || mag < 0) mag = 0;
                         cv.pool[rowBase + k] = mag;
                     }
@@ -557,7 +513,6 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
                 // current read bin by ySkew * maxBinShift as a continuous offset
                 // that advances by one bin-unit per frame.
                 if (ySkew !== 0) {
-                    const maxBinShift = numBins * 0.5;
                     // Accumulated bin offset advances each frame by ySkew bins
                     cv.ySkewPhase = (cv.ySkewPhase ?? 0) + ySkew;
                     const binOffset = cv.ySkewPhase % numBins;

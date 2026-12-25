@@ -16,12 +16,7 @@ const PREVIEW_QUALITY = ['preview-lq-mp3', 'preview-lq-ogg', 'preview-hq-mp3', '
 const LOAD_QUALITY = ['preview-hq-mp3', 'preview-hq-ogg', 'preview-lq-mp3', 'preview-lq-ogg'];
 
 function pickUrl(item, order) {
-    const previews = item?.previews;
-    if (!previews) return null;
-    for (const key of order) {
-        if (previews[key]) return previews[key];
-    }
-    return null;
+    return order.map(key => item.previews?.[key]).find(Boolean);
 }
 
 function proxied(url) {
@@ -30,21 +25,12 @@ function proxied(url) {
 
 function readSourceBpm(item) {
     // Accept either the flat `bpm` field or `ac_analysis.ac_tempo` so metadata isn't silently dropped.
-    const raw = item?.bpm ?? item?.ac_analysis?.ac_tempo;
-    const bpm = Number(raw);
+    const bpm = Number(item.bpm ?? item.ac_analysis?.ac_tempo);
     return Number.isFinite(bpm) && bpm > 0 ? bpm : null;
 }
 
 function describe(item) {
-    return item?.name || `sound ${item?.id ?? ''}`.trim();
-}
-
-function spectroThumbUrl(item) {
-    return item?.images?.spectral_m || null;
-}
-
-function spectroFullUrl(item) {
-    return item?.images?.spectral_l || spectroThumbUrl(item);
+    return item.name || `sound ${item.id}`;
 }
 
 export function setupFreesoundModal({ addTrackFromArrayBuffer, getBpm, getGlobalLoopDuration }) {
@@ -66,8 +52,6 @@ export function setupFreesoundModal({ addTrackFromArrayBuffer, getBpm, getGlobal
         pageInfo: document.getElementById('fsPageInfo'),
     };
 
-    if (!el.modal || !el.results) return;
-
     // One <audio> for the modal's lifetime — keeps the decoder/connection warm between previews.
     const audio = new Audio();
     audio.preload = 'none';
@@ -80,7 +64,6 @@ export function setupFreesoundModal({ addTrackFromArrayBuffer, getBpm, getGlobal
         navAbort: null,
         loading: false,
         previewBtn: null,
-        rows: [],
         lastFocus: null,
         // True until the user edits a BPM field directly — then it's theirs, we stop syncing it.
         bpmIsAuto: true,
@@ -104,19 +87,6 @@ export function setupFreesoundModal({ addTrackFromArrayBuffer, getBpm, getGlobal
             el.nextBtn.disabled = true;
         } else {
             updatePagination();
-        }
-    }
-
-    function clearResults() {
-        session.rows = [];
-        el.results.replaceChildren();
-    }
-
-    // Defensive: reopening the modal must never present a stranded/disabled button.
-    function resetRowButtons() {
-        for (const row of session.rows) {
-            row.loadBtn.disabled = false;
-            row.loadBtn.textContent = 'Load';
         }
     }
 
@@ -195,11 +165,7 @@ export function setupFreesoundModal({ addTrackFromArrayBuffer, getBpm, getGlobal
             const raw = await response.arrayBuffer();
             const sourceBpm = readSourceBpm(item);
             const name = `${item.name || 'freesound'}_${item.id}`.replace(/\.[^/.]+$/, '');
-            const license = item.license;
-
-            await addTrackFromArrayBuffer(
-                raw, name, sourceBpm, license
-            );
+            await addTrackFromArrayBuffer(raw, name, sourceBpm, item.license);
 
             // Tempo is matched at playback time from the loop's length, not time-stretched here.
             setStatus(sourceBpm
@@ -235,7 +201,7 @@ export function setupFreesoundModal({ addTrackFromArrayBuffer, getBpm, getGlobal
 
         left.append(title, meta);
 
-        const thumbUrl = spectroThumbUrl(item);
+        const thumbUrl = item.images?.spectral_m;
         let thumb = null;
         if (thumbUrl) {
             thumb = document.createElement('img');
@@ -265,18 +231,15 @@ export function setupFreesoundModal({ addTrackFromArrayBuffer, getBpm, getGlobal
         if (thumb) row.append(thumb);
         row.append(actions);
 
-        return { row, previewBtn, loadBtn };
+        return row;
     }
 
     function showSpectroZoom(item) {
-        const fullUrl = spectroFullUrl(item);
-        if (!fullUrl) return;
-
         const overlay = document.createElement('div');
         overlay.className = 'fs-spectro-zoom';
 
         const img = document.createElement('img');
-        img.src = fullUrl;
+        img.src = item.images.spectral_l || item.images.spectral_m;
         img.alt = `Spectrogram of ${describe(item)}`;
 
         const close = () => overlay.remove();
@@ -293,20 +256,12 @@ export function setupFreesoundModal({ addTrackFromArrayBuffer, getBpm, getGlobal
     }
 
     function renderResults(results) {
-        clearResults();
-
         if (!results.length) {
             setStatus('No results. Try a broader query or a wider duration range.');
             return;
         }
 
-        const frag = document.createDocumentFragment();
-        for (const item of results) {
-            const built = buildRow(item);
-            session.rows.push(built);
-            frag.appendChild(built.row);
-        }
-        el.results.appendChild(frag);
+        el.results.replaceChildren(...results.map(buildRow));
 
         setStatus(`Found ${results.length} result(s). Preview or load a sound.`);
     }
@@ -341,16 +296,15 @@ export function setupFreesoundModal({ addTrackFromArrayBuffer, getBpm, getGlobal
             query,
             page: String(page),
             page_size: String(PAGE_SIZE),
-            sort: el.sort.value || 'score',
+            sort: el.sort.value,
             fields: SEARCH_FIELDS,
+            filter: buildFilter(),
         });
-        const filter = buildFilter();
-        if (filter) params.set('filter', filter);
-        return `${API_SEARCH_URL}?${params.toString()}`;
+        return `${API_SEARCH_URL}?${params}`;
     }
 
     function pageUrl(url) {
-        return `${API_PAGE_URL}?${new URLSearchParams({ url }).toString()}`;
+        return `${API_PAGE_URL}?${new URLSearchParams({ url })}`;
     }
 
     // Single funnel for every page transition: aborting/race-guarding/busy-state restoration live here once.
@@ -361,7 +315,7 @@ export function setupFreesoundModal({ addTrackFromArrayBuffer, getBpm, getGlobal
         const token = ++session.navToken;
 
         stopPreview();
-        clearResults();
+        el.results.replaceChildren();
         setStatus(label);
         setNavBusy(true);
 
@@ -410,15 +364,10 @@ export function setupFreesoundModal({ addTrackFromArrayBuffer, getBpm, getGlobal
 
     // Only fills blanks, so reopening never discards values the user typed.
     function prefillFilters() {
-        const duration = getGlobalLoopDuration ? getGlobalLoopDuration() : null;
+        const duration = getGlobalLoopDuration();
         if (!el.durationMin.value && !el.durationMax.value) {
-            if (duration !== null && duration > 0) {
-                el.durationMin.value = Math.max(0, duration - 10).toFixed(1);
-                el.durationMax.value = (duration + 10).toFixed(1);
-            } else {
-                el.durationMin.value = '5';
-                el.durationMax.value = '20';
-            }
+            el.durationMin.value = Math.max(0, duration - 10).toFixed(1);
+            el.durationMax.value = (duration + 10).toFixed(1);
         }
 
         syncBpmFromGlobal();
@@ -427,9 +376,8 @@ export function setupFreesoundModal({ addTrackFromArrayBuffer, getBpm, getGlobal
     // Keeps the BPM range following the global BPM until the user types their own
     // numbers (session.bpmIsAuto); safe whether the modal is open/closed or fields are blank.
     function syncBpmFromGlobal() {
-        if (!getBpm || !session.bpmIsAuto) return;
+        if (!session.bpmIsAuto) return;
         const bpm = getBpm();
-        if (!Number.isFinite(bpm) || bpm <= 0) return;
         el.bpmMin.value = String(Math.max(1, Math.round(bpm - 20)));
         el.bpmMax.value = String(Math.round(bpm + 20));
     }
@@ -437,7 +385,6 @@ export function setupFreesoundModal({ addTrackFromArrayBuffer, getBpm, getGlobal
     function openModal() {
         session.lastFocus = document.activeElement;
         prefillFilters();
-        resetRowButtons();
         updatePagination();
         el.modal.classList.add('open');
         el.modal.setAttribute('aria-hidden', 'false');
@@ -460,26 +407,26 @@ export function setupFreesoundModal({ addTrackFromArrayBuffer, getBpm, getGlobal
 
     // ── Wiring ──────────────────────────────────────────────────────────────
 
-    el.openBtn?.addEventListener('click', openModal);
-    el.closeBtn?.addEventListener('click', closeModal);
-    el.searchBtn?.addEventListener('click', doSearch);
-    el.prevBtn?.addEventListener('click', goPrev);
-    el.nextBtn?.addEventListener('click', goNext);
+    el.openBtn.addEventListener('click', openModal);
+    el.closeBtn.addEventListener('click', closeModal);
+    el.searchBtn.addEventListener('click', doSearch);
+    el.prevBtn.addEventListener('click', goPrev);
+    el.nextBtn.addEventListener('click', goNext);
 
     for (const input of [el.query, el.durationMin, el.durationMax, el.bpmMin, el.bpmMax]) {
-        input?.addEventListener('keydown', e => {
+        input.addEventListener('keydown', e => {
             if (e.key !== 'Enter') return;
             e.preventDefault();
             doSearch();
         });
     }
-    el.sort?.addEventListener('change', () => {
+    el.sort.addEventListener('change', () => {
         if (el.query.value.trim()) doSearch();
     });
 
     // Once the user edits a BPM field themselves, we stop overwriting it on global BPM changes.
     for (const input of [el.bpmMin, el.bpmMax]) {
-        input?.addEventListener('input', () => { session.bpmIsAuto = false; });
+        input.addEventListener('input', () => { session.bpmIsAuto = false; });
     }
 
     el.modal.addEventListener('click', e => {
