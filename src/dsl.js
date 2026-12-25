@@ -25,6 +25,7 @@ const createClockMod = () => ({ ...CLOCK_DEFAULTS });
 
 // Tokenizer
 
+// Blanks comments out with spaces, so positions still match the original source.
 function stripComments(src) {
     let out = '';
     let i = 0;
@@ -40,12 +41,12 @@ function stripComments(src) {
             out += ch;
             i++;
         } else if (ch === '/' && src[i + 1] === '/') {
-            while (i < src.length && src[i] !== '\n') i++;
-            out += '\n';
+            while (i < src.length && src[i] !== '\n') { out += ' '; i++; }
         } else if (ch === '/' && src[i + 1] === '*') {
-            i += 2;
-            while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) i++;
-            i += 2;
+            const close = src.indexOf('*/', i + 2);
+            const end = close < 0 ? src.length : close + 2;
+            out += ' '.repeat(end - i);
+            i = end;
         } else {
             out += ch;
             i++;
@@ -844,7 +845,7 @@ function applyMethod(state, method, args) {
     }
 }
 
-function compile(ast) {
+export function compile(ast) {
     const state = { blur: null, clockMod: null, granulate: null, scale: null, rotate: null, skew: null, transpose: null };
     if (ast.seqIndices && ast.seqIndices.clockMod) {
         state.clockMod = { ...ast.seqIndices.clockMod };
@@ -879,37 +880,27 @@ function compile(ast) {
     };
 }
 
-// Serializer — converts an AST back to canonical DSL string, used by the overlay drag
-// system to round-trip SVG handle edits back into the code input. Only covers what
-// dragging can produce (fft size, gain, mask, pipeline), not seq/slicep/clock statements.
-
-function serializeMaskNode(node) {
-    switch (node.type) {
-        case 'Region':
-            return `${node.name}(${node.args.join(', ')})`;
-        case 'Not': {
-            const inner = serializeMaskNode(node.expr);
-            return node.expr.type === 'BinOp' ? `!(${inner})` : `!${inner}`;
-        }
-        case 'BinOp': {
-            const leftStr = serializeMaskNode(node.left);
-            const rightInner = serializeMaskNode(node.right);
-            const rightStr = node.right.type === 'BinOp' ? `(${rightInner})` : rightInner;
-            return `${leftStr} ${node.op} ${rightStr}`;
-        }
-        default:
-            throw new Error(`Unknown mask node type '${node.type}'`);
+// Returns the { from, to } source range of one argument of the nth mask region, so a
+// drag can edit just that number and leave the rest of the code alone.
+export function findRegionArg(src, regionIdx, argIdx) {
+    const code = stripComments(src);
+    const region = [...code.matchAll(/\b(?:low|high|band|harmonic)\s*\(/g)][regionIdx];
+    if (!region) return null;
+    let from = region.index + region[0].length;
+    let depth = 0;
+    for (let i = from; i < code.length; i++) {
+        const ch = code[i];
+        if (depth === 0 && (ch === ',' || ch === ')')) {
+            if (argIdx-- === 0) {
+                const [, lead, arg] = code.slice(from, i).match(/^(\s*)(.*?)\s*$/s);
+                return { from: from + lead.length, to: from + lead.length + arg.length };
+            }
+            if (ch === ')') return null;
+            from = i + 1;
+        } else if (ch === '(') depth++;
+        else if (ch === ')') depth--;
     }
-}
-
-export function serialize(ast) {
-    let s = '';
-    if (ast.fftSize) s += `fft ${ast.fftSize}\n`;
-    if (ast.gain !== null && ast.gain !== undefined) s += `gain ${ast.gain}\n`;
-    if (ast.mask) s += serializeMaskNode(ast.mask);
-    if (ast.mask && ast.pipeline?.length) s += '\n';
-    if (ast.pipeline?.length) s += ast.pipeline.map(link => `${link.method}(${link.args.join(', ')})`).join('.');
-    return s;
+    return null;
 }
 
 // Convenience: tryCompileDSL() returns { code, blur, clockMod, granulate, scale, rotate,

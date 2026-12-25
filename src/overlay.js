@@ -1,7 +1,7 @@
 import { TRACK_SPEC_W, TRACK_SPEC_H, DEFAULT_NYQUIST } from './constants.js';
 import { state } from './state.js';
-import { tryCompileDSL, serialize } from './dsl.js';
-import { getTrackCode, setTrackCode } from './code-editor.js';
+import { compile, findRegionArg } from './dsl.js';
+import { getTrackCode } from './code-editor.js';
 
 const OVERLAY_COLORS = ['#ff3c6e', '#00e5ff', '#aaff00', '#ff9500'];
 
@@ -123,7 +123,8 @@ export function handleSvgDragMove(e) {
 
     d.node.args[d.argIdx] = hz;
 
-    setTrackCode(d.track.codeView, serialize(d.ast));
+    const range = findRegionArg(getTrackCode(d.track.codeView), d.regionIdx, d.argIdx);
+    if (range) d.track.codeView.dispatch({ changes: { ...range, insert: String(hz) } });
 
     d.line.setAttribute('y1', y); d.line.setAttribute('y2', y);
     d.hit.setAttribute('y1', y);  d.hit.setAttribute('y2', y);
@@ -140,13 +141,8 @@ export function handleSvgDragEnd() {
     const d = state.activeSvgDrag;
     d.track.currentAst = d.ast;
     renderTrackOverlay(d.track, d.track.currentAst);
-    const { code, blur, requiresCanvasPool, eval2D } = tryCompileDSL(getTrackCode(d.track.codeView));
+    d.track.code = getTrackCode(d.track.codeView);
+    const { code, requiresCanvasPool, eval2D } = compile(d.ast);
     d.track.workletNode?.port.postMessage({ type: 'updateCode', code, requiresCanvasPool: !!requiresCanvasPool, eval2D: !!eval2D });
-    d.track.workletNode?.port.postMessage({
-        type: 'updateBlur',
-        freqAmt: blur?.freqAmt ?? 0,
-        timeAmt: blur?.timeAmt ?? 0,
-        mix: blur?.mix ?? 1,
-    });
     state.activeSvgDrag = null;
 }
