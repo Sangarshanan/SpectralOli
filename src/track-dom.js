@@ -1,12 +1,12 @@
 import { TRACK_SPEC_W, TRACK_SPEC_H, TRACK_WAVE_W, TRACK_WAVE_H } from './constants.js';
-import { trackLanes, trackNavigator } from './dom.js';
+import { trackLanes } from './dom.js';
 import { state } from './state.js';
-import { tryCompileDSL, parse, hasSeqStatement } from './dsl.js';
+import { tryCompileDSL, parse, hasSeqStatement, TRANSFORM_NAMES } from './dsl.js';
 import { setupWaveformDrag, drawTrackWaveform } from './waveform.js';
 import { detectSlices } from './slicer.js';
 
 import { renderTrackOverlay } from './overlay.js';
-import { updateNavigator, toggleCollapse } from './navigator.js';
+import { updateNavigator, toggleCollapse, selectTrack } from './navigator.js';
 import { updateMuteSolo, startSingleTrack, scheduleDSLUpdate } from './playback.js';
 import { duplicateTrack, removeTrack } from './tracks.js';
 import { isMac } from './shortcuts.js';
@@ -24,12 +24,7 @@ const laneVisibilityObserver = new IntersectionObserver(entries => {
 
 // Track DOM builder
 
-// Transform-pipeline method names — used to detect whether the current last
-// line is already a pipeline statement (dot-chain continues) or something
-// else (a fresh pipeline statement must start on its own line).
-const TRANSFORM_METHOD_NAMES = ['blur', 'sgranulate', 'scale', 'rotate', 'skew', 'transpose'];
-
-export const SUGGESTION_GROUPS = {
+const SUGGESTION_GROUPS = {
     entries: [
         [
             { label: 'slicep()', insert: 'slicep 512\nseq("0:")', tooltip: 'slicep n - Percussive slicing', domain: 'global' },
@@ -87,8 +82,6 @@ export const SUGGESTION_GROUPS = {
     ]
 };
 
-
-
 function formatLicense(license) {
     if (!license) return '';
     const lower = license.toLowerCase();
@@ -130,7 +123,6 @@ export function buildTrackDOM(track) {
         track.name = nameInput.value;
         updateNavigator();
     });
-    track.nameInput = nameInput;
 
     const dupBtn = document.createElement('button');
     dupBtn.className = 'btn-action btn-duplicate';
@@ -213,14 +205,12 @@ export function buildTrackDOM(track) {
     preCanvas.className = 'track-spec-pre';
     preCanvas.width = TRACK_SPEC_W;
     preCanvas.height = TRACK_SPEC_H;
-    track.preCanvas = preCanvas;
     track.preCtx = preCanvas.getContext('2d');
 
     const postCanvas = document.createElement('canvas');
     postCanvas.className = 'track-spec-post';
     postCanvas.width = TRACK_SPEC_W;
     postCanvas.height = TRACK_SPEC_H;
-    track.postCanvas = postCanvas;
     track.postCtx = postCanvas.getContext('2d');
 
     const overlaySvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -260,26 +250,9 @@ export function buildTrackDOM(track) {
     const editorHost = document.createElement('div');
     editorHost.className = 'track-code';
 
-    function selectLane() {
-        state.selectedTrackId = track.id;
-        state.tracks.forEach(t => {
-            if (t.el) t.el.classList.toggle('active-lane', t.id === track.id);
-        });
-        trackNavigator.querySelectorAll('.nav-pill').forEach(p => {
-            p.classList.toggle('active', p.dataset.trackId === track.id);
-        });
-    }
-
-    // Reassigned once the suggestion-chip UI below is set up; forward-declared
-    // here so it can be wired into the editor's cursor-activity callback.
-    let handleKeyup = () => { };
-
     const codeView = createTrackCodeEditor(editorHost, {
-        onApply: () => { selectLane(); applyTrackCode(track); },
-        onUpdate: (code) => {
-            track.code = code;
-        },
-        onCursorActivity: () => handleKeyup(),
+        onApply: () => { selectTrack(track.id); applyTrackCode(track); },
+        onCursorActivity: () => updateGroup(),
     });
     track.codeView = codeView;
 
@@ -289,78 +262,40 @@ export function buildTrackDOM(track) {
     const chipsRow = document.createElement('div');
     chipsRow.className = 'snippet-chips';
 
-    function getRandomSpec(method, totalSlices) {
-        const grid = Math.min(totalSlices || 16, 32);
-        const probs = [0.5, 0.6, 0.7, 0.8, 0.9, 1];
-        const prob = probs[Math.floor(Math.random() * probs.length)];
+    const pick = (options) => options[Math.floor(Math.random() * options.length)];
 
-        let spec = "0";
-        if (method === '.at()') {
-            const r = Math.random();
-            if (r < 0.35) {
-                spec = `${Math.floor(Math.random() * grid)}`;
-            } else if (r < 0.60) {
-                const count = Math.random() < 0.5 ? 2 : 3;
-                const steps = new Set();
-                while (steps.size < count) {
-                    steps.add(Math.floor(Math.random() * grid));
-                }
-                spec = Array.from(steps).sort((a, b) => a - b).join(", ");
-            } else if (r < 0.80) {
-                const neg = Math.floor(Math.random() * Math.min(grid, 8)) + 1;
-                spec = `-${neg}`;
-            } else {
-                const step = Math.min(grid, 16);
-                const q = Math.max(2, Math.floor(step / 4));
-                spec = `0:${q}, ${q * 2}:${Math.min(grid, q * 3)}`;
-            }
-        } else {
-            const r = Math.random();
-            const step = Math.min(grid, 16);
-            const half = Math.floor(step / 2) || 4;
-            const quarter = Math.floor(step / 4) || 2;
-            if (r < 0.40) {
-                const choices = [`:${quarter}`, `:${half}`, `${half}:`, `${step - quarter}:`];
-                spec = choices[Math.floor(Math.random() * choices.length)];
-            } else if (r < 0.75) {
-                const starts = [0, quarter, half, step - quarter];
-                const s = starts[Math.floor(Math.random() * starts.length)];
-                const e = Math.min(grid, s + quarter * (Math.random() < 0.5 ? 1 : 2));
-                spec = `${s}:${e}`;
-            } else {
-                spec = `:${quarter}, ${half}:${half + quarter}`;
-            }
+    // A random target for .at(): one step, a few steps, one from the end, or two ranges.
+    function getRandomSpec(grid) {
+        const r = Math.random();
+        if (r < 0.35) return `${Math.floor(Math.random() * grid)}`;
+        if (r < 0.60) {
+            const count = Math.min(grid, Math.random() < 0.5 ? 2 : 3);
+            const steps = new Set();
+            while (steps.size < count) steps.add(Math.floor(Math.random() * grid));
+            return Array.from(steps).sort((a, b) => a - b).join(', ');
         }
-        return { spec, prob };
-    }
-
-    function getRandomEvery(totalSlices, isChain) {
-        const grid = Math.min(totalSlices || 16, 32);
-        const cycleChoices = [2, 3, 4, 6, 8].filter(c => c <= Math.max(4, grid / 2));
-        const cycles = cycleChoices[Math.floor(Math.random() * cycleChoices.length)] || 4;
-        return isChain ? `.every(${cycles}, )` : `every(${cycles}, )`;
+        if (r < 0.80) return `-${Math.floor(Math.random() * Math.min(grid, 8)) + 1}`;
+        const q = Math.max(2, Math.floor(Math.min(grid, 16) / 4));
+        return `0:${q}, ${q * 2}:${Math.min(grid, q * 3)}`;
     }
 
     function insertSuggestion(item) {
         const val = getTrackCode(codeView);
         let textToInsert = item.insert;
+        const grid = Math.min(state.activeTrack?.slices?.length || 16, 32);
 
         if (item.label === '.at()') {
-            const totalSlices = state?.activeTrack?.slices?.length || 16;
-            const { spec, prob } = getRandomSpec(item.label, totalSlices);
-            textToInsert = `${item.label.slice(0, 3)}("${spec}", , ${prob})`;
+            textToInsert = `.at("${getRandomSpec(grid)}", , ${pick([0.5, 0.6, 0.7, 0.8, 0.9, 1])})`;
         } else if (item.label === '.every()' || item.label === 'every()') {
-            const totalSlices = state?.activeTrack?.slices?.length || 16;
-            textToInsert = getRandomEvery(totalSlices, item.label.startsWith('.'));
+            const cycles = pick([2, 3, 4, 6, 8].filter(c => c <= Math.max(4, grid / 2)));
+            textToInsert = item.label.replace(')', `${cycles}, )`);
         } else if (textToInsert.includes('\nseq("0:")') && hasSeqStatement(val)) {
             // Slice chips bundle a starter seq("0:"); drop it if one already exists.
             textToInsert = textToInsert.replace('\nseq("0:")', '');
         }
 
         if (item.isModifier) {
-            const sel = codeView.state.selection.main;
-            const start = sel.from;
-            const end = sel.to;
+            const { from: start, to: end } = codeView.state.selection.main;
             const newVal = val.slice(0, start) + textToInsert + val.slice(end);
             let newCursor;
             const emptyArg = textToInsert.indexOf(", )");
@@ -389,8 +324,7 @@ export function buildTrackDOM(track) {
         } else if (item.sameLine) {
             // Appends directly onto the end of the current (mask) line — no
             // leading dot, no new line, e.g. ` + high(4000)`.
-            const trimmed = val.trimEnd();
-            const newVal = trimmed + textToInsert;
+            const newVal = val.trimEnd() + textToInsert;
             codeView.dispatch({
                 changes: { from: 0, to: val.length, insert: newVal },
                 selection: { anchor: newVal.length },
@@ -405,30 +339,21 @@ export function buildTrackDOM(track) {
             } else if (textToInsert.startsWith('.')) {
                 let trimmed = val.trimEnd();
                 if (trimmed.endsWith(';')) trimmed = trimmed.slice(0, -1);
-                const lines = trimmed.split('\n');
-                const lastLine = lines[lines.length - 1] || '';
-                if (item.domain === 'transform') {
-                    const lastLineIsPipeline = TRANSFORM_METHOD_NAMES.some(name =>
-                        new RegExp(`\\b${name}\\s*\\(`).test(lastLine));
-                    if (lastLineIsPipeline) {
-                        if (trimmed.endsWith('.')) textToInsert = textToInsert.slice(1);
-                        insertPos = trimmed.length;
-                        newVal = trimmed + textToInsert;
-                    } else {
-                        // Last line is a mask (or something else) — a transform
-                        // pipeline must start on its own line, without the dot.
-                        textToInsert = textToInsert.slice(1);
-                        insertPos = trimmed.length + 1;
-                        newVal = trimmed + '\n' + textToInsert;
-                    }
+                const lastLine = trimmed.split('\n').at(-1);
+                const lastLineIsPipeline = TRANSFORM_NAMES.some(name => new RegExp(`\\b${name}\\s*\\(`).test(lastLine));
+                if (item.domain === 'transform' && !lastLineIsPipeline) {
+                    // Last line is a mask (or something else) — a transform
+                    // pipeline must start on its own line, without the dot.
+                    textToInsert = textToInsert.slice(1);
+                    insertPos = trimmed.length + 1;
+                    newVal = trimmed + '\n' + textToInsert;
                 } else {
-                    // Time domain operators (.on, .at) should chain directly
                     if (trimmed.endsWith('.')) textToInsert = textToInsert.slice(1);
                     insertPos = trimmed.length;
                     newVal = trimmed + textToInsert;
                 }
             } else {
-                let trimmed = val.trimEnd();
+                const trimmed = val.trimEnd();
                 insertPos = trimmed.length + 1;
                 newVal = trimmed + '\n' + textToInsert;
             }
@@ -449,23 +374,20 @@ export function buildTrackDOM(track) {
         }
 
         codeView.focus();
-        handleKeyup();
+        updateGroup();
     }
 
     function renderSuggestions() {
         chipsRow.innerHTML = '';
-        const pages = SUGGESTION_GROUPS[activeGroup] || SUGGESTION_GROUPS.entries;
+        const pages = SUGGESTION_GROUPS[activeGroup];
         const totalPages = pages.length;
-        if (currentPage >= totalPages) currentPage = 0;
 
-        const pageItems = pages[currentPage] || [];
-
-        for (const item of pageItems) {
+        for (const item of pages[currentPage]) {
             const chip = document.createElement('button');
             chip.type = 'button';
-            chip.className = `snippet-chip chip-${item.domain || 'rhythm'}`;
+            chip.className = `snippet-chip chip-${item.domain}`;
             chip.textContent = item.label;
-            if (item.tooltip) chip.setAttribute('data-tooltip', item.tooltip);
+            chip.setAttribute('data-tooltip', item.tooltip);
             chip.addEventListener('click', () => insertSuggestion(item));
             chipsRow.appendChild(chip);
         }
@@ -492,9 +414,9 @@ export function buildTrackDOM(track) {
         }
     }
 
-    handleKeyup = function () {
+    function updateGroup() {
         const textBefore = getTrackCode(codeView).slice(0, codeView.state.selection.main.head);
-        if (/(?:\.(?:at|every)|every)\([^\)]*$/.test(textBefore)) {
+        if (/(?:\.(?:at|every)|every)\([^)]*$/.test(textBefore)) {
             switchGroup('modifiers');
         } else if (/(?:seq|slicep|slicem|slicee|at|fast|slow)\b[^\n]*$/.test(textBefore)) {
             switchGroup('chain_pattern');
@@ -503,7 +425,7 @@ export function buildTrackDOM(track) {
         } else if (!textBefore.trim()) {
             switchGroup('entries');
         }
-    };
+    }
 
     renderSuggestions();
     const hint = document.createElement('span');
@@ -525,7 +447,7 @@ export function buildTrackDOM(track) {
 }
 
 export function unobserveTrackLane(track) {
-    if (track.el) laneVisibilityObserver.unobserve(track.el);
+    laneVisibilityObserver.unobserve(track.el);
 }
 
 // Apply DSL code to a track
@@ -539,75 +461,42 @@ export function applyTrackCode(track) {
     state.activeTrack = track;
 
     const src = getTrackCode(track.codeView).trim();
-    let { code, blur, clockMod, granulate, scale, rotate, skew, transpose, requiresCanvasPool, eval2D, seqIndices, fftSize, pendingSlice, error } = tryCompileDSL(src);
+    let compiled = tryCompileDSL(src);
 
-    if (track.errorSpan) {
-        if (error) {
-            track.errorSpan.textContent = error;
-            track.errorSpan.classList.add('visible');
-            setEditorError(track.codeView, true);
-            return;
-        } else {
-            track.errorSpan.textContent = '';
-            track.errorSpan.classList.remove('visible');
-            setEditorError(track.codeView, false);
-        }
-    }
+    track.errorSpan.textContent = compiled.error ?? '';
+    track.errorSpan.classList.toggle('visible', !!compiled.error);
+    setEditorError(track.codeView, compiled.error);
+    if (compiled.error) return;
 
     track.code = src;
 
-    // Apply pendingSlice — always re-derive from code; UI cannot override this.
-    if (pendingSlice && track.audioBuffer) {
-        let newSlices = null;
-        if (pendingSlice.kind === 'percussion' || pendingSlice.kind === 'melodic') {
-            newSlices = detectSlices(track.audioBuffer, pendingSlice.fftSize, pendingSlice.kind);
-        } else if (pendingSlice.kind === 'equal') {
-            const total = track.audioBuffer.length;
-            const n = Math.max(1, pendingSlice.n);
-            const chunkSize = Math.floor(total / n);
-            newSlices = [];
-            for (let i = 0; i < n; i++) {
-                newSlices.push({
-                    start: i * chunkSize,
-                    end: i === n - 1 ? total : (i + 1) * chunkSize,
-                });
-            }
-        }
-        if (newSlices) {
-            track.slices = newSlices;
-        }
-    } else if (!pendingSlice) {
-        // No slicing directive in code → remove any existing slices
+    // Slices always come from the code: without a slicing directive there are none.
+    const { pendingSlice } = compiled;
+    if (!pendingSlice) {
         track.slices = null;
+    } else if (pendingSlice.kind === 'equal') {
+        const total = track.audioBuffer.length;
+        const { n } = pendingSlice;
+        const chunkSize = Math.floor(total / n);
+        track.slices = Array.from({ length: n }, (_, i) => ({
+            start: i * chunkSize,
+            end: i === n - 1 ? total : (i + 1) * chunkSize,
+        }));
+    } else {
+        track.slices = detectSlices(track.audioBuffer, pendingSlice.fftSize, pendingSlice.kind);
     }
     // Compile again so seq() counts the new slices.
-    seqIndices = tryCompileDSL(src).seqIndices;
+    compiled = tryCompileDSL(src);
 
-    track.clockMod = clockMod;
+    track.clockMod = compiled.clockMod;
     // Use scheduleDSLUpdate so the audio-engine swap happens at the next
     // downbeat rather than instantly mid-bar, preventing rhythmic glitches
-    // during live performance. Visual updates above have already happened.
-    scheduleDSLUpdate(track, {
-        code, blur, clockMod, granulate, scale, rotate, skew, transpose,
-        requiresCanvasPool, eval2D, seqIndices, fftSize,
-    }, wasAlreadyPlaying);
+    // during live performance.
+    scheduleDSLUpdate(track, compiled, wasAlreadyPlaying);
 
-    try {
-        renderTrackOverlay(track, parse(src));
-    } catch {
-        renderTrackOverlay(track, null);
-    }
+    renderTrackOverlay(track, parse(src));
 
-    if (seqIndices && Array.isArray(seqIndices)) {
-        const active = new Set();
-        for (const s of seqIndices) {
-            if (!s.muted && typeof s.sliceIndex === 'number') {
-                active.add(s.sliceIndex);
-            }
-        }
-        track.activeSliceIndices = active;
-    } else {
-        track.activeSliceIndices = null;
-    }
+    const { seqIndices } = compiled;
+    track.activeSliceIndices = seqIndices && new Set(seqIndices.filter(s => !s.muted).map(s => s.sliceIndex));
     drawTrackWaveform(track);
 }

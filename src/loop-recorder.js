@@ -16,10 +16,6 @@ function recordingName() {
 export function setupLoopRecorder({
     openButton, modal, closeButton, recordButton, barsSelect, status, bpmInput, beatsInput,
 }) {
-    if (!openButton || !modal || !closeButton || !recordButton || !barsSelect || !status) {
-        return { dispose() {} };
-    }
-
     let session = null;
     let statusRaf = null;
     let isStarting = false;
@@ -122,7 +118,6 @@ export function setupLoopRecorder({
                 buffer,
                 recordingName(),
                 completedSession.loopBeats,
-                completedSession.bpm,
                 state.playing,
             );
             setStatus(`Added ${completedSession.bars}-bar loop.`);
@@ -179,7 +174,7 @@ export function setupLoopRecorder({
             silentGain.connect(state.masterGain);
 
             const newSession = {
-                mode: 'armed', stream, source, node, silentGain, bars, bpm, beatsPerCycle,
+                mode: 'armed', stream, source, node, silentGain, bars, beatsPerCycle,
                 barDuration, startAt, endAt, loopBeats: bars * beatsPerCycle,
             };
             session = newSession;
@@ -237,11 +232,4 @@ export function setupLoopRecorder({
 
     window.addEventListener('pagehide', cancel);
     setControls('idle');
-    setStatus('');
-
-    return {
-        dispose() {
-            cancel();
-        },
-    };
 }

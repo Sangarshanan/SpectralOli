@@ -3,12 +3,12 @@ import { setupFreesoundModal } from './freesound-modal.js';
 import { setupLoopRecorder } from './loop-recorder.js';
 import { state } from './state.js';
 import {
-    playBtn, statusText, dropZone, fileInput, bpmInput, beatsInput,
+    playBtn, dropZone, fileInput, bpmInput, beatsInput,
     recordLoopOpenBtn, recordLoopModal, recordLoopCloseBtn,
     recordBarsSelect, recordLoopBtn, recordLoopStatus,
 } from './dom.js';
 import { initMasterCanvas } from './spectrogram.js';
-import { drawTrackWaveform, sendSlicesToWorklet } from './waveform.js';
+import { drawTrackWaveform, sendLoopPointsToWorklet } from './waveform.js';
 import { handleSvgDragMove, handleSvgDragEnd } from './overlay.js';
 import { startAllTracks, stopAllTracks, setClock } from './playback.js';
 import { applyTrackCode } from './track-dom.js';
@@ -16,7 +16,6 @@ import { createTrack, addTrackFromArrayBuffer } from './tracks.js';
 import { updatePlayButton } from './navigator.js';
 import { ensureAudioCtx } from './audio-context.js';
 import { isApplyShortcut } from './shortcuts.js';
-
 
 // Viewport resize
 
@@ -34,18 +33,11 @@ function handleViewportResize() {
 window.addEventListener('mousemove', e => {
     if (state.activeWaveDrag) {
         const track = state.activeWaveDrag;
-        // Classic loop start/end drag only
         const rect = track.waveCanvas.getBoundingClientRect();
         const r = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
         if (track.dragging === 'start') track.loopStartRatio = Math.min(r, track.loopEndRatio - 0.005);
         else track.loopEndRatio = Math.max(r, track.loopStartRatio + 0.005);
-        if (track.audioBuffer) {
-            track.workletNode.port.postMessage({
-                type: 'updateLoopPoints',
-                loopStart: Math.floor(track.loopStartRatio * track.audioBuffer.length),
-                loopEnd: Math.floor(track.loopEndRatio * track.audioBuffer.length),
-            });
-        }
+        sendLoopPointsToWorklet(track);
         drawTrackWaveform(track);
     } else if (state.activeSvgDrag) {
         handleSvgDragMove(e);
@@ -54,19 +46,11 @@ window.addEventListener('mousemove', e => {
 
 window.addEventListener('mouseup', () => {
     if (state.activeWaveDrag) {
-        const track = state.activeWaveDrag;
-        if (track.dragging && track.dragging.kind === 'slice') {
-            sendSlicesToWorklet(track);
-        }
-        track.dragging = null;
+        state.activeWaveDrag.dragging = null;
         state.activeWaveDrag = null;
     }
     if (state.activeSvgDrag) handleSvgDragEnd();
 });
-
-
-
-import { updateEditorTheme } from './code-editor.js';
 
 // Play button
 
@@ -75,33 +59,13 @@ playBtn.addEventListener('click', () => {
     else startAllTracks();
 });
 
-// Theme setup
-
-const applyTheme = (theme) => {
-    document.documentElement.setAttribute('data-theme', theme);
-    for (const track of state.tracks.values()) {
-        if (track.codeView) {
-            updateEditorTheme(track.codeView);
-        }
-    }
-};
-
-// Default to dark
-applyTheme('dark');
-
 // BPM & beats-per-cycle inputs
 
-bpmInput?.addEventListener('change', () => {
+bpmInput.addEventListener('change', () => {
     setClock(Math.max(1, parseInt(bpmInput.value) || 80), state.beatsPerCycle);
-    freesoundModal?.syncBpmFromGlobal();
+    freesoundModal.syncBpmFromGlobal();
 });
-bpmInput?.addEventListener('keydown', e => {
-    if (e.key === 'Enter') {
-        setClock(Math.max(1, parseInt(bpmInput.value) || 80), state.beatsPerCycle);
-        freesoundModal?.syncBpmFromGlobal();
-    }
-});
-beatsInput?.addEventListener('input', () => {
+beatsInput.addEventListener('input', () => {
     setClock(state.bpm, Math.max(1, parseInt(beatsInput.value) || 4));
 });
 
@@ -110,20 +74,13 @@ beatsInput?.addEventListener('input', () => {
 window.addEventListener('keydown', e => {
     if (!isApplyShortcut(e) || e.target.closest?.('.cm-editor')) return;
     e.preventDefault();
-    if (!state.selectedTrackId) return;
     const track = state.tracks.get(state.selectedTrackId);
-    if (!track) return;
-    applyTrackCode(track);
+    if (track) applyTrackCode(track);
 });
 
 // File import + Freesound modal
 
-setupFileImport({
-    dropZone,
-    fileInput,
-    addTrackFromArrayBuffer,
-    setStatus: text => { statusText.textContent = text; },
-});
+setupFileImport({ dropZone, fileInput, addTrackFromArrayBuffer });
 
 const freesoundModal = setupFreesoundModal({
     addTrackFromArrayBuffer,

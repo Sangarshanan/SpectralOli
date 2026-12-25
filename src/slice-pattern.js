@@ -23,6 +23,12 @@ const DEFAULT_SLICE_COUNT = 16;
 
 const shorten = (step, n) => ({ ...step, duration: (step.duration ?? 1) / n });
 
+// A number in the millions would freeze the page, even while it is still being typed.
+function countOf(n) {
+    if (n > 64) throw new Error(`${n} is too many, use 64 or less`);
+    return Math.max(1, Math.round(n) || 1);
+}
+
 const slotsOf = (steps) => [...new Set(steps.map(step => step.slot))];
 
 // Gives reordered or repeated steps the slot they now play in, out of those `from` had.
@@ -47,44 +53,31 @@ function passesOf(pattern) {
 const eachPass = (operation) => (pattern) => attachMethods(passesOf(pattern).flatMap(pass => operation(pass)));
 
 /**
- * Parse a slice-spec string into an array of index/range tokens.
- * @param {string} [specStr] 
- * @returns {Array<{type: 'index'|'range', index?: number, start?: number|null, stop?: number|null}>}
+ * Resolves a slice-spec string ("0, 2, -1, 4:8") to positions in a sequence of `length`.
+ * @returns {number[]}
  */
-function parseSpec(specStr) {
-    if (!specStr || typeof specStr !== 'string' || !specStr.trim()) {
-        return [];
-    }
-    const tokens = specStr.split(',').map(s => s.trim()).filter(Boolean);
-    const parsed = [];
-    for (const token of tokens) {
+function parseSpec(spec, length) {
+    if (typeof spec !== 'string') return [];
+    const fromEnd = (i) => (i < 0 ? length + i : i);
+    const bound = (text, fallback) => {
+        const n = text && !isNaN(Number(text)) ? parseInt(text, 10) : fallback;
+        return Math.max(0, Math.min(length, fromEnd(n)));
+    };
+    return spec.split(',').flatMap(token => {
         if (token.includes(':')) {
-            const parts = token.split(':').map(s => s.trim());
-            const start = parts[0] !== '' && !isNaN(Number(parts[0])) ? parseInt(parts[0], 10) : null;
-            const stop = parts[1] !== undefined && parts[1] !== '' && !isNaN(Number(parts[1])) ? parseInt(parts[1], 10) : null;
-            parsed.push({ type: 'range', start, stop });
-        } else {
-            const val = parseInt(token, 10);
-            if (!isNaN(val)) {
-                parsed.push({ type: 'index', index: val });
-            }
+            const [start, stop] = token.split(':').map(s => s.trim());
+            const from = bound(start, 0);
+            return Array.from({ length: Math.max(0, bound(stop, length) - from) }, (_, i) => from + i);
         }
-    }
-    return parsed;
+        const index = fromEnd(parseInt(token, 10));
+        if (index >= 0 && index < length) return [index];
+        if (!isNaN(index)) console.warn(`[SlicePattern] Index ${token.trim()} out of bounds for length ${length}`);
+        return [];
+    });
 }
 
-/**
- * Generate a Pattern from a slice-spec string against buffer slice count N.
- * @param {string} [spec] 
- * @param {number|Array|Object} [bufferSliceCount] 
- * @returns {Pattern}
- */
+// Makes the pattern chainable: seq().stutter(2).at(...)
 function attachMethods(pattern) {
-    if (!pattern || !Array.isArray(pattern)) return pattern;
-    if (pattern.__slicePattern) return pattern;
-
-    Object.defineProperty(pattern, '__slicePattern', { value: true, enumerable: false, writable: true, configurable: true });
-
     const define = (name, value) => Object.defineProperty(pattern, name, { value, enumerable: false, writable: true, configurable: true });
 
     for (const [name, op] of Object.entries({ at, every })) {
@@ -103,53 +96,15 @@ function attachMethods(pattern) {
     return pattern;
 }
 
-export function seq(spec, bufferSliceCount) {
-    let N = DEFAULT_SLICE_COUNT;
-    if (typeof bufferSliceCount === 'number' && bufferSliceCount >= 0) {
-        N = bufferSliceCount;
-    } else if (bufferSliceCount && typeof bufferSliceCount.length === 'number') {
-        N = bufferSliceCount.length;
-    } else if (state && state.activeTrack && state.activeTrack.slices && typeof state.activeTrack.slices.length === 'number') {
-        N = state.activeTrack.slices.length;
-    }
-
-    if (!spec || typeof spec !== 'string' || !spec.trim()) {
-        const pattern = [];
-        for (let i = 0; i < N; i++) {
-            pattern.push({ sliceIndex: i, muted: false, slot: pattern.length });
-        }
-        return attachMethods(pattern);
-    }
-
-    const parsed = parseSpec(spec);
-    const pattern = [];
-
-    for (const item of parsed) {
-        if (item.type === 'range') {
-            let start = item.start !== null && item.start !== undefined ? item.start : 0;
-            let stop = item.stop !== null && item.stop !== undefined ? item.stop : N;
-
-            if (start < 0) start = N + start;
-            if (stop < 0) stop = N + stop;
-
-            start = Math.max(0, Math.min(N, start));
-            stop = Math.max(0, Math.min(N, stop));
-
-            for (let i = start; i < stop; i++) {
-                pattern.push({ sliceIndex: i, muted: false, slot: pattern.length });
-            }
-        } else if (item.type === 'index') {
-            let idx = item.index;
-            if (idx < 0) idx = N + idx;
-            if (idx < 0 || idx >= N) {
-                console.warn(`[SlicePattern] Index ${item.index} out of bounds for buffer length ${N}`);
-            } else {
-                pattern.push({ sliceIndex: idx, muted: false, slot: pattern.length });
-            }
-        }
-    }
-
-    return attachMethods(pattern);
+/**
+ * Generate a Pattern from a slice-spec string, counting the active track's slices.
+ * @param {string} [spec] All slices when left out.
+ * @param {number} [sliceCount]
+ * @returns {Pattern}
+ */
+export function seq(spec, sliceCount = state.activeTrack?.slices?.length ?? DEFAULT_SLICE_COUNT) {
+    const all = typeof spec !== 'string' || !spec.trim();
+    return attachMethods(parseSpec(all ? ':' : spec, sliceCount).map((sliceIndex, slot) => ({ sliceIndex, muted: false, slot })));
 }
 
 /**
@@ -166,65 +121,17 @@ export function at(spec, operation, prob = 1, rng = Math.random) {
     return eachPass(within(spec, operation, prob, rng));
 }
 
-function within(spec, operation, prob = 1, rng = Math.random) {
+function within(spec, operation, prob, rng) {
     return (pattern) => {
-        if (pattern.length === 0) return attachMethods([]);
-
         const slots = slotsOf(pattern);
-        const L = slots.length;
-        const parsed = parseSpec(spec);
-        const isTargeted = new Array(L).fill(false);
-        let anyValidTarget = false;
+        const p = typeof prob === 'number' ? prob : 1;
+        const chosen = new Set([...new Set(parseSpec(spec, slots.length))].sort((a, b) => a - b).filter(() => !(p < 1) || rng() < p));
+        if (!chosen.size) return pattern;
 
-        for (const item of parsed) {
-            if (item.type === 'range') {
-                let start = item.start !== null && item.start !== undefined ? item.start : 0;
-                let stop = item.stop !== null && item.stop !== undefined ? item.stop : L;
-
-                if (start < 0) start = L + start;
-                if (stop < 0) stop = L + stop;
-
-                start = Math.max(0, Math.min(L, start));
-                stop = Math.max(0, Math.min(L, stop));
-
-                for (let i = start; i < stop; i++) {
-                    isTargeted[i] = true;
-                    anyValidTarget = true;
-                }
-            } else if (item.type === 'index') {
-                let idx = item.index;
-                if (idx < 0) idx = L + idx;
-                if (idx < 0 || idx >= L) {
-                    console.warn(`[SlicePattern] Index ${item.index} out of bounds for pattern length ${L}`);
-                } else {
-                    isTargeted[idx] = true;
-                    anyValidTarget = true;
-                }
-            }
-        }
-
-        const p = typeof prob === 'number' ? Math.max(0, Math.min(1, prob)) : 1;
-        if (p < 1) {
-            anyValidTarget = false;
-            for (let i = 0; i < L; i++) {
-                if (isTargeted[i]) {
-                    if (rng() < p) {
-                        anyValidTarget = true;
-                    } else {
-                        isTargeted[i] = false;
-                    }
-                }
-            }
-        }
-
-        if (!anyValidTarget) {
-            return attachMethods(pattern);
-        }
-
-        const targeted = (step) => isTargeted[slots.indexOf(step.slot)];
+        const targeted = (step) => chosen.has(slots.indexOf(step.slot));
         const operated = operation(pattern.filter(targeted));
         const rest = pattern.filter(step => !targeted(step));
-        return attachMethods([...rest, ...operated].sort((a, b) => a.slot - b.slot));
+        return [...rest, ...operated].sort((a, b) => a.slot - b.slot);
     };
 }
 
@@ -234,8 +141,8 @@ function within(spec, operation, prob = 1, rng = Math.random) {
  * @returns {Operation}
  */
 export function stutter(count) {
-    const n = Math.max(1, Math.round(count) || 1);
-    return (pattern) => attachMethods(pattern.flatMap(step => Array.from({ length: n }, () => shorten(step, n))));
+    const n = countOf(count);
+    return (pattern) => pattern.flatMap(step => Array.from({ length: n }, () => shorten(step, n)));
 }
 
 /**
@@ -243,12 +150,7 @@ export function stutter(count) {
  * @returns {Operation}
  */
 export function reverse() {
-    return (pattern) => {
-        return attachMethods(pattern.map(step => ({
-            ...step,
-            reversed: !step.reversed
-        })));
-    };
+    return (pattern) => pattern.map(step => ({ ...step, reversed: !step.reversed }));
 }
 
 /**
@@ -258,12 +160,12 @@ export function reverse() {
  */
 export function shuffle(rng = Math.random) {
     return (pattern) => {
-        const copy = pattern.map(step => ({ ...step }));
+        const copy = [...pattern];
         for (let i = copy.length - 1; i > 0; i--) {
             const j = Math.floor(rng() * (i + 1));
             [copy[i], copy[j]] = [copy[j], copy[i]];
         }
-        return attachMethods(reslot(copy, pattern));
+        return reslot(copy, pattern);
     };
 }
 
@@ -272,12 +174,7 @@ export function shuffle(rng = Math.random) {
  * @returns {Operation}
  */
 export function silence() {
-    return (pattern) => {
-        return attachMethods(pattern.map(step => ({
-            ...step,
-            muted: true
-        })));
-    };
+    return (pattern) => pattern.map(step => ({ ...step, muted: true }));
 }
 
 /**
@@ -286,8 +183,8 @@ export function silence() {
  * @returns {Operation}
  */
 export function repeat(n) {
-    const count = Math.max(1, Math.round(n) || 1);
-    return (pattern) => attachMethods(reslot(Array.from({ length: count }, () => pattern.map(step => shorten(step, count))).flat(), pattern));
+    const count = countOf(n);
+    return (pattern) => reslot(Array.from({ length: count }, () => pattern.map(step => shorten(step, count))).flat(), pattern);
 }
 
 /**
@@ -301,10 +198,9 @@ export function repeat(n) {
  */
 export function euclid(hits, steps, offset = 0) {
     return (pattern) => {
-        if (pattern.length === 0) return attachMethods([]);
-
+        if (!pattern.length) return pattern;
         const slots = slotsOf(pattern);
-        const S = (typeof steps === 'number' && steps > 0) ? steps : slots.length;
+        const S = (typeof steps === 'number' && steps > 0) ? countOf(steps) : slots.length;
         const H = Math.max(0, Math.min(S, Math.round(hits)));
 
         const pulses = bjorklund(H, S);
@@ -312,12 +208,10 @@ export function euclid(hits, steps, offset = 0) {
         const off = ((offset % S) + S) % S;
         const rotated = pulses.slice(S - off).concat(pulses.slice(0, S - off));
 
-        const result = pattern.map(step => ({
+        return pattern.map(step => ({
             ...step,
             muted: step.muted || rotated[slots.indexOf(step.slot) % S] === 0,
         }));
-
-        return attachMethods(result);
     };
 }
 
@@ -342,6 +236,7 @@ function bjorklund(hits, steps) {
 
     return [...a, ...b].flat();
 }
+
 /**
  * Palindrome mirror: plays the targeted block forward then backward, each at half
  * length so both fit the block's own time window.
@@ -349,10 +244,8 @@ function bjorklund(hits, steps) {
  * @returns {Operation}
  */
 export function mirror() {
-    return (pattern) => {
-        if (pattern.length <= 1) return attachMethods(pattern.map(s => ({ ...s })));
-        return attachMethods(reslot([...pattern, ...[...pattern].reverse()].map(step => shorten(step, 2)), pattern));
-    };
+    return (pattern) => pattern.length <= 1 ? pattern
+        : reslot([...pattern, ...[...pattern].reverse()].map(step => shorten(step, 2)), pattern);
 }
 
 /**
@@ -369,7 +262,7 @@ export function mirror() {
  */
 export function every(n, operation) {
     const apply = (pattern) => {
-        const cycles = Math.max(1, Math.round(n) || 1);
+        const cycles = countOf(n);
         const passes = passesOf(pattern);
         if (!passes.length) return attachMethods([]);
         // Unroll until both this every() and any earlier one come round together.
@@ -390,10 +283,7 @@ export function every(n, operation) {
  */
 export function fast(mult = 2) {
     const factor = Math.abs(Number(mult)) || 1;
-    return (pattern) => attachMethods(pattern.map(step => ({
-        ...step,
-        speedMultiplier: (step.speedMultiplier ?? 1) * factor
-    })));
+    return (pattern) => pattern.map(step => ({ ...step, speedMultiplier: (step.speedMultiplier ?? 1) * factor }));
 }
 
 export function slow(mult = 2) {

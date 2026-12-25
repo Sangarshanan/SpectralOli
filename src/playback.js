@@ -38,24 +38,20 @@ export function setClock(bpm, beatsPerCycle) {
 // Pushes a compiled DSL result to a track's worklet — shared by applyTrackCode
 // and duplicateTrack so the two call sites can't drift out of sync.
 export function sendCompiledDSLToWorklet(track, compiled) {
-    const port = track.workletNode?.port;
-    if (!port) return;
-    const {
-        code, blur, clockMod, granulate, scale, rotate, skew, transpose,
-        requiresCanvasPool, eval2D, seqIndices, fftSize,
-    } = compiled;
+    const { port } = track.workletNode;
+    const { code, blur, clockMod, sgranulate, scale, rotate, skew, transpose, seqIndices, fftSize } = compiled;
 
     port.postMessage({ type: 'updateFFT', size: fftSize ?? 1024 });
     port.postMessage({ type: 'updateClockMod', clockMod: clockMod || CLOCK_DEFAULTS });
-    port.postMessage({ type: 'updateCode', code, requiresCanvasPool: !!requiresCanvasPool, eval2D: !!eval2D });
+    port.postMessage({ type: 'updateCode', code });
     port.postMessage({ type: 'updateBlur', freqAmt: blur?.freqAmt ?? 0, timeAmt: blur?.timeAmt ?? 0, mix: blur?.mix ?? 1 });
-    port.postMessage({ type: 'updateGranulate', params: granulate ?? null });
-    port.postMessage({ type: 'updateScale', params: scale ?? null });
-    port.postMessage({ type: 'updateRotate', params: rotate ?? null });
-    port.postMessage({ type: 'updateSkew', params: skew ?? null });
-    port.postMessage({ type: 'updateTranspose', params: transpose ?? null });
+    port.postMessage({ type: 'updateGranulate', params: sgranulate });
+    port.postMessage({ type: 'updateScale', params: scale });
+    port.postMessage({ type: 'updateRotate', params: rotate });
+    port.postMessage({ type: 'updateSkew', params: skew });
+    port.postMessage({ type: 'updateTranspose', params: transpose });
     sendSlicesToWorklet(track);
-    port.postMessage({ type: 'updateSeq', indices: seqIndices ?? null });
+    port.postMessage({ type: 'updateSeq', indices: seqIndices });
 }
 
 // Schedules a compiled DSL payload for the next downbeat. If the transport isn't
@@ -70,7 +66,7 @@ export function scheduleDSLUpdate(track, compiled, wasAlreadyPlaying = false) {
     }
     // Already playing — defer to the next downbeat to avoid a mid-bar glitch.
     track.pendingCompiledDSL = compiled;
-    track.workletNode?.port.postMessage({ type: 'setPendingUpdate' });
+    track.workletNode.port.postMessage({ type: 'setPendingUpdate' });
 }
 
 

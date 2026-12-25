@@ -2,13 +2,12 @@ import { state } from './state.js';
 
 // ── Waveform drawing ─────────────────────────────────────────────────────────
 
-export function drawWaveformOntoCanvas(ctx, W, H, track) {
-    const { audioBuffer, loopStartRatio, loopEndRatio } = track;
+export function drawTrackWaveform(track) {
+    const { waveCtx: ctx, audioBuffer, loopStartRatio, loopEndRatio } = track;
+    const { width: W, height: H } = track.waveCanvas;
 
     ctx.fillStyle = '#090909';
     ctx.fillRect(0, 0, W, H);
-
-    if (!audioBuffer) return;
 
     const data = audioBuffer.getChannelData(0);
 
@@ -66,41 +65,22 @@ export function drawWaveformOntoCanvas(ctx, W, H, track) {
             const isActive = !track.activeSliceIndices || track.activeSliceIndices.has(i);
             const x = Math.round((sl.start / totalSamples) * W);
 
-            if (isActive) {
-                const col = i === 0 ? '#00cc55' : '#00ccbb';
-                ctx.strokeStyle = col;
-                ctx.lineWidth = (i === 0) ? 2 : 1;
-                ctx.beginPath();
-                ctx.moveTo(x, 0);
-                ctx.lineTo(x, H);
-                ctx.stroke();
+            // Inactive slices get a dimmed line and a dark, dim chip.
+            const col = i === 0 ? '#00cc55' : '#00ccbb';
+            ctx.strokeStyle = isActive ? col : 'rgba(34, 51, 51, 0.35)';
+            ctx.lineWidth = isActive && i === 0 ? 2 : 1;
+            ctx.beginPath();
+            ctx.moveTo(x, 0);
+            ctx.lineTo(x, H);
+            ctx.stroke();
 
-                // Active label chip
-                ctx.fillStyle = col;
-                ctx.fillRect(x, 0, 14, 12);
-                ctx.fillStyle = '#000';
-                ctx.font = 'bold 7px monospace';
-                ctx.textAlign = 'left';
-                ctx.textBaseline = 'top';
-                ctx.fillText(String(i), x + 2, 2);
-            } else {
-                // Inactive slice: dimmed boundary line and ghost/muted chip
-                ctx.strokeStyle = 'rgba(34, 51, 51, 0.35)';
-                ctx.lineWidth = 1;
-                ctx.beginPath();
-                ctx.moveTo(x, 0);
-                ctx.lineTo(x, H);
-                ctx.stroke();
-
-                // Ghost/muted chip: dark gray background #111 with dim gray text #444
-                ctx.fillStyle = '#111';
-                ctx.fillRect(x, 0, 14, 12);
-                ctx.fillStyle = '#444';
-                ctx.font = 'bold 7px monospace';
-                ctx.textAlign = 'left';
-                ctx.textBaseline = 'top';
-                ctx.fillText(String(i), x + 2, 2);
-            }
+            ctx.fillStyle = isActive ? col : '#111';
+            ctx.fillRect(x, 0, 14, 12);
+            ctx.fillStyle = isActive ? '#000' : '#444';
+            ctx.font = 'bold 7px monospace';
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'top';
+            ctx.fillText(String(i), x + 2, 2);
         });
     } else {
         // Classic loop start/end handles
@@ -117,16 +97,6 @@ export function drawWaveformOntoCanvas(ctx, W, H, track) {
             ctx.fillText(lbl, hx, 2);
         });
     }
-}
-
-export function drawTrackWaveform(track) {
-    if (!track.waveCtx) return;
-    drawWaveformOntoCanvas(
-        track.waveCtx, 
-        track.waveCanvas.width, 
-        track.waveCanvas.height, 
-        track
-    );
 }
 
 // ── Waveform drag setup ──────────────────────────────────────────────────────
@@ -171,8 +141,16 @@ export function setupWaveformDrag(track) {
     });
 }
 
-// ── Send updated slices to worklet ──────────────────────────────────────────
+// ── Send slices and loop points to the worklet ───────────────────────────────
+
+export function sendLoopPointsToWorklet(track) {
+    track.workletNode.port.postMessage({
+        type: 'updateLoopPoints',
+        loopStart: Math.floor(track.loopStartRatio * track.audioBuffer.length),
+        loopEnd: Math.floor(track.loopEndRatio * track.audioBuffer.length),
+    });
+}
 
 export function sendSlicesToWorklet(track) {
-    track.workletNode?.port.postMessage({ type: 'updateSlices', slices: track.slices ?? null });
+    track.workletNode.port.postMessage({ type: 'updateSlices', slices: track.slices ?? null });
 }

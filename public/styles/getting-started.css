@@ -2,13 +2,9 @@
     --ink: #d0d0d0;
     --bg: #080808;
     --panel: #101010;
-    --panel-hover: #161616;
     --line: #222222;
-    --muted: #707070;
     --accent: #00ff88;
-    --accent-dim: rgba(0, 255, 136, 0.15);
     --blue: #00e5ff;
-    --pink: #ff3c6e;
     --yellow: #ff9500;
     --maxw: 920px;
 }

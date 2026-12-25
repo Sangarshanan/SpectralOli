@@ -1,6 +1,6 @@
 import { UI_BANDS, TRACK_SPEC_W, TRACK_SPEC_H, DEFAULT_NYQUIST } from './constants.js';
 import { LUTS } from './palette.js';
-import { masterCanvas, masterStack, paletteSelect } from './dom.js';
+import { clockFill, masterCanvas, masterStack, paletteSelect } from './dom.js';
 import { state } from './state.js';
 import { beatAt } from './audio-context.js';
 
@@ -32,7 +32,7 @@ export function initMasterCanvas() {
 
     state.masterVisData = Array.from({ length: state.masterW }, () => new Float32Array(UI_BANDS));
     state.masterVisHead = 0;
-    state.masterBandRows = null;
+    state.masterBandRows = computeBandRows(state.masterH);
 
     // Frequency axis is a static layer, redrawn only on init/resize.
     if (!state.masterAxisCanvas) {
@@ -44,11 +44,6 @@ export function initMasterCanvas() {
     state.masterAxisCanvas.width  = state.masterW;
     state.masterAxisCanvas.height = state.masterH;
     drawFreqAxis(state.masterAxisCanvas.getContext('2d'), state.masterW, state.masterH);
-}
-
-function ensureMasterBandRows() {
-    if (state.masterBandRows) return;
-    state.masterBandRows = computeBandRows(state.masterH);
 }
 
 // Frequency axis labels
@@ -74,65 +69,41 @@ export function drawFreqAxis(ctx, w, h) {
     ctx.restore();
 }
 
-// Per-track spectrogram
+// Paints a ring buffer of band magnitudes, oldest column first, into a W-wide pixel buffer.
+function paintColumns(pixels, W, columns, head, bandRows, lut, vizMax) {
+    for (let x = 0; x < W; x++) {
+        const frame = columns[(head + x) % W];
+        for (let b = 0; b < UI_BANDS; b++) {
+            const mag = frame[b];
+            if (mag < 0.0001) continue;
+            const ti    = Math.min(255, Math.floor(256 * Math.pow(mag / vizMax, 0.4))) * 3;
+            const color = 0xFF000000 | (lut[ti + 2] << 16) | (lut[ti + 1] << 8) | lut[ti];
+            const yBot  = bandRows[b * 2 + 1];
+            for (let row = bandRows[b * 2]; row < yBot; row++) pixels[row * W + x] = color;
+        }
+    }
+}
+
+const activeLut = () => LUTS[paletteSelect.value];
+
+// Per-track spectrogram: the untouched signal in grey under the processed one in colour.
 
 function drawTrackSpectrogram(track) {
-    const lut      = LUTS[paletteSelect.value] || LUTS.matrix;
-    const SW       = TRACK_SPEC_W;
-    const SH       = TRACK_SPEC_H;
-    const visHead  = track.visHead;
-    const preData  = track.visPreData;
-    const postData = track.visPostData;
-    const timeCols = SW;
-
     track.prePixels32.fill(0xFF000000);
-    for (let x = 0; x < timeCols; x++) {
-        const frame = track.visPreData[(track.visHead + x) % timeCols];
-        for (let b = 0; b < UI_BANDS; b++) {
-            const mag = frame[b];
-            if (mag < 0.0001) continue;
-            const g     = Math.min(255, Math.floor(256 * Math.pow(mag / track.vizMaxPre, 0.4)));
-            const color = 0xFF000000 | (g << 16) | (g << 8) | g;
-            const yTop  = trackBandRows[b * 2];
-            const yBot  = trackBandRows[b * 2 + 1];
-            for (let row = yTop; row < yBot; row++) {
-                if (row >= 0 && row < SH) track.prePixels32[row * SW + x] = color;
-            }
-        }
-    }
+    paintColumns(track.prePixels32, TRACK_SPEC_W, track.visPreData, track.visHead, trackBandRows, LUTS.grey, 1);
     track.preCtx.putImageData(track.preImgData, 0, 0);
 
-// Layer 1: post-FX colored
     track.postPixels32.fill(0);
-    for (let x = 0; x < timeCols; x++) {
-        const frame = track.visPostData[(track.visHead + x) % timeCols];
-        for (let b = 0; b < UI_BANDS; b++) {
-            const mag = frame[b];
-            if (mag < 0.0001) continue;
-            const ti    = Math.min(255, Math.floor(256 * Math.pow(mag / track.vizMax, 0.4)));
-            const color = 0xFF000000 | (lut[ti * 3 + 2] << 16) | (lut[ti * 3 + 1] << 8) | lut[ti * 3];
-            const yTop  = trackBandRows[b * 2];
-            const yBot  = trackBandRows[b * 2 + 1];
-            for (let row = yTop; row < yBot; row++) {
-                if (row >= 0 && row < SH) track.postPixels32[row * SW + x] = color;
-            }
-        }
-    }
+    paintColumns(track.postPixels32, TRACK_SPEC_W, track.visPostData, track.visHead, trackBandRows, activeLut(), 1);
     track.postCtx.putImageData(track.postImgData, 0, 0);
 }
 
 // Master spectrogram
 
 function drawMasterSpectrogram() {
-    if (!state.masterAnalyser || !state.masterImgData) return;
-
-    const lut = LUTS[paletteSelect.value] || LUTS.matrix;
-    ensureMasterBandRows();
-
     state.masterAnalyser.getFloatFrequencyData(state.masterFreqData);
 
     const col     = state.masterVisData[state.masterVisHead];
-    col.fill(0);
     const binSize = state.masterFreqData.length / UI_BANDS;
     for (let b = 0; b < UI_BANDS; b++) {
         let maxVal = -Infinity;
@@ -155,36 +126,16 @@ function drawMasterSpectrogram() {
     state.masterVizMax += (Math.max(maxMag, 0.001) - state.masterVizMax) * 0.05;
 
     state.masterPixels32.fill(0xFF000000);
-    for (let x = 0; x < state.masterW; x++) {
-        const frame = state.masterVisData[(state.masterVisHead + x) % state.masterW];
-        for (let b = 0; b < UI_BANDS; b++) {
-            const mag = frame[b];
-            if (mag < 0.0001) continue;
-            const ti    = Math.min(255, Math.floor(256 * Math.pow(mag / state.masterVizMax, 0.4)));
-            const color = 0xFF000000 | (lut[ti * 3 + 2] << 16) | (lut[ti * 3 + 1] << 8) | lut[ti * 3];
-            const yTop  = state.masterBandRows[b * 2];
-            const yBot  = state.masterBandRows[b * 2 + 1];
-            for (let row = yTop; row < yBot; row++) {
-                if (row >= 0 && row < state.masterH) state.masterPixels32[row * state.masterW + x] = color;
-            }
-        }
-    }
-
-    const ctx = masterCanvas.getContext('2d');
-    ctx.putImageData(state.masterImgData, 0, 0);
+    paintColumns(state.masterPixels32, state.masterW, state.masterVisData, state.masterVisHead, state.masterBandRows, activeLut(), state.masterVizMax);
+    masterCanvas.getContext('2d').putImageData(state.masterImgData, 0, 0);
 }
 
 // Clock UI
 
-let clockFillEl;
-
 function updateClockUI() {
-    if (!state.audioCtx) return;
-    if (clockFillEl === undefined) clockFillEl = document.getElementById('global-clock-fill');
-    if (!clockFillEl) return;
     const cycles = beatAt(state.audioCtx.currentTime) / state.beatsPerCycle;
     const masterPhase = cycles - Math.floor(cycles);
-    clockFillEl.style.transform = `scaleX(${masterPhase})`;
+    clockFill.style.transform = `scaleX(${masterPhase})`;
 }
 
 // Animation loop, capped at 30fps — well above STFT hop rate (~11ms) so it reads identically while halving redraw work on 60/120Hz displays.
