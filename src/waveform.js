@@ -48,13 +48,12 @@ export function drawTrackWaveform(track) {
     ctx.stroke();
 
     if (track.slices) {
-        const totalSamples = data.length;
         if (track.activeSliceIndices) {
             ctx.fillStyle = 'rgba(0, 0, 0, 0.65)';
             track.slices.forEach((sl, i) => {
                 if (!track.activeSliceIndices.has(i)) {
-                    const xStart = Math.round((sl.start / totalSamples) * W);
-                    const xEnd = Math.round((sl.end / totalSamples) * W);
+                    const xStart = Math.round(sl.start * W);
+                    const xEnd = Math.round(sl.end * W);
                     ctx.fillRect(xStart, 0, Math.max(1, xEnd - xStart), H);
                 }
             });
@@ -63,7 +62,7 @@ export function drawTrackWaveform(track) {
         // Draw numbered slice markers
         track.slices.forEach((sl, i) => {
             const isActive = !track.activeSliceIndices || track.activeSliceIndices.has(i);
-            const x = Math.round((sl.start / totalSamples) * W);
+            const x = Math.round(sl.start * W);
 
             // Inactive slices get a dimmed line and a dark, dim chip.
             const col = i === 0 ? '#00cc55' : '#00ccbb';
@@ -141,16 +140,12 @@ export function setupWaveformDrag(track) {
     });
 }
 
-// ── Send slices and loop points to the worklet ───────────────────────────────
+// ── Send loop points to the worklet ──────────────────────────────────────────
 
 export function sendLoopPointsToWorklet(track) {
     track.workletNode.port.postMessage({
         type: 'updateLoopPoints',
-        loopStart: Math.floor(track.loopStartRatio * track.audioBuffer.length),
-        loopEnd: Math.floor(track.loopEndRatio * track.audioBuffer.length),
+        loopStart: track.loopStartRatio,
+        loopEnd: track.loopEndRatio,
     });
-}
-
-export function sendSlicesToWorklet(track) {
-    track.workletNode.port.postMessage({ type: 'updateSlices', slices: track.slices ?? null });
 }

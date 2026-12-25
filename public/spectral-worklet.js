@@ -44,15 +44,14 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
         super();
 
         // ─── Clock & buffer state ───────────────────────────────────────────
-        // { bpm, beatsPerCycle, loopBeats, anchorBeat, anchorTime }. A track's position is
+        // { bpm, beatsPerCycle, anchorBeat, anchorTime, audio, loopBeats }. A track's position is
         // always computed from this shared clock, never accumulated, so tracks can't drift.
-        // loopBeats is the buffer's musical length; null falls back to one global cycle.
+        // audio is the loop rendered for this bpm, loopBeats its musical length.
         this.clock = null;
         this.pendingClock = null; // takes over at its anchorTime (a downbeat)
         this._prevCycle = 0;
-        this.sourceBuffer = null; // Float32Array of raw PCM samples
-        this.loopStart = 0;       // sample index
-        this.loopEnd = 0;         // sample index (exclusive)
+        this.loopStart = 0;       // fractions of the loop
+        this.loopEnd = 1;
         this.clockMod = null;     // { speedMultiplier, isReversed }
         this.playing = false;
 
@@ -80,7 +79,7 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
         this.transposeFx = false;
 
         // Slice sequencer state
-        this.slices      = null;  // [{start, end}, ...] in samples, set by updateSlices
+        this.slices      = null;  // [{start, end}, ...] as fractions of the loop, set by updateSlices
         this.seqIndices  = null;  // [0, 1, 3, ...] or null (= play all sequentially)
         // Normalized cumulative step boundaries within one cycle: length N+1,
         // running 0 → 1. Rebuilt whenever the pattern changes, so the sequencer
@@ -133,9 +132,6 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
                 if (event.data.size !== this.fftSize) this._initFFT(event.data.size); // already validated by the DSL
             } else if (Object.prototype.hasOwnProperty.call(EFFECT_PARAMS, event.data.type)) {
                 this._updateEffect(EFFECT_PARAMS[event.data.type], event.data.params);
-            } else if (event.data.type === 'setBuffer') {
-                this.sourceBuffer = new Float32Array(event.data.buffer);
-                this._restartSTFT();
             } else if (event.data.type === 'updateLoopPoints') {
                 this.loopStart = event.data.loopStart;
                 this.loopEnd = event.data.loopEnd;
@@ -153,6 +149,7 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
                 this._restartSTFT();
             } else if (event.data.type === 'stop') {
                 this.playing = false;
+                this.clock = this.pendingClock ?? this.clock; // a stopped track needn't wait for it
             } else if (event.data.type === 'updateSlices') {
                 this.slices = event.data.slices;
                 // Step widths follow slice lengths, so the layout is now stale.
@@ -176,20 +173,19 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
     _rebuildSeqBounds() {
         // Without a slicing directive seq() counts 16 equal slices (DEFAULT_SLICE_COUNT).
         if (!this.slices || this.slices.length === 0) {
-            const chunk = this.sourceBuffer.length / 16;
-            this.slices = Array.from({ length: 16 }, (_, i) => ({ start: Math.floor(i * chunk), end: Math.floor((i + 1) * chunk) }));
+            this.slices = Array.from({ length: 16 }, (_, i) => ({ start: i / 16, end: (i + 1) / 16 }));
         }
 
         const bounds = new Float64Array(this.seqIndices.length + 1);
         this.seqIndices.forEach((step, i) => {
             const sl = this.slices[Math.min(step.sliceIndex, this.slices.length - 1)];
-            bounds[i + 1] = bounds[i] + Math.max(1, sl.end - sl.start) * (step.duration ?? 1);
+            bounds[i + 1] = bounds[i] + Math.max(1e-6, sl.end - sl.start) * (step.duration ?? 1);
         });
 
         // Slices play at the same tempo-snapped rate as the plain loop, so a pattern
         // covering the whole buffer repeats once per loop, a shorter one more often.
         const total = bounds[bounds.length - 1];
-        this.seqRepeatsPerLoop = this.sourceBuffer.length / total;
+        this.seqRepeatsPerLoop = 1 / total;
         this.seqBounds = bounds.map(b => b / total);
     }
 
@@ -210,7 +206,7 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
         const output = outputs[0][0];
 
         // Outputs start out silent, so there is nothing to clear.
-        if (!this.sourceBuffer || !this.playing || !this.clock || this.loopEnd <= this.loopStart) return true;
+        if (!this.playing || !this.clock || this.loopEnd <= this.loopStart) return true;
 
         // Sound leaves the STFT one window after it goes in, so read the loop that far
         // ahead: every track is then heard on the clock, whatever its fft size.
@@ -254,22 +250,21 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
         this.olaBuffer.fill(0, this.fftSize - 128, this.fftSize);
 
         // 3. Generate 128 samples via shared clock position → buffer index
-        const { bpm, beatsPerCycle, loopBeats } = this.clock;
+        const { bpm, loopBeats, audio } = this.clock;
         const { speedMultiplier = 1.0, isReversed = false } = this.clockMod || {};
 
         const isSeq = this.seqIndices && this.seqIndices.length > 0;
         if (isSeq && !this.seqBounds) this._rebuildSeqBounds();
 
         // A reversed plain loop runs backwards; a reversed seq() reverses each slice instead.
-        const repeatsPerBeat = speedMultiplier / (loopBeats > 0 ? loopBeats : beatsPerCycle)
+        const repeatsPerBeat = speedMultiplier / loopBeats
             * (isSeq ? this.seqRepeatsPerLoop : isReversed ? -1 : 1);
         // The nudge stops rounding from repeating/skipping samples at exactly natural speed.
         const startPhase = this._beatAt(time) * repeatsPerBeat + 1e-9;
         const phaseInc = repeatsPerBeat * bpm / 60 / sampleRate;
 
         for (let i = 0; i < 128; i++) {
-            let sample;
-
+            let silent;
             let phase = startPhase + i * phaseInc;
             phase -= Math.floor(phase);
 
@@ -281,26 +276,18 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
                 // Progress through the current step, 0 → 1
                 const withinStep = stepSpan > 0 ? (phase - stepStart) / stepSpan : 0;
 
-                const step  = this.seqIndices[stepIdx];
-                const sl    = this.slices[Math.min(step.sliceIndex, this.slices.length - 1)];
-                const slLen = sl.end - sl.start;
+                const step = this.seqIndices[stepIdx];
+                const { start, end } = this.slices[Math.min(step.sliceIndex, this.slices.length - 1)];
+                // A step shorter than its slice cuts it off; a faster one starts it again.
+                const offset = withinStep * (end - start) * (step.duration ?? 1) * (step.speedMultiplier ?? 1) % (end - start);
                 // Per-step reversed (from reverse() op) OR global clockMod rev()
-                const isRev = step.reversed || isReversed;
-
-                if (slLen > 0 && !step.muted) {
-                    // Rate follows tempo, so slices repitch as BPM changes. A step shorter
-                    // than its slice cuts it off; a faster one starts the slice again.
-                    const off = Math.floor(withinStep * slLen * (step.duration ?? 1) * (step.speedMultiplier ?? 1)) % slLen;
-                    const sampleOffset = isRev ? (slLen - 1 - off) : off;
-                    sample = this.sourceBuffer[sl.start + sampleOffset];
-                } else {
-                    sample = 0;
-                }
+                phase = step.reversed || isReversed ? end - offset : start + offset;
+                silent = step.muted || end <= start;
             } else {
                 // ─ Plain loop (respects loopStart/loopEnd gate) ─
-                const index = Math.min(Math.floor(phase * this.sourceBuffer.length), this.sourceBuffer.length - 1);
-                sample = index < this.loopStart || index >= this.loopEnd ? 0 : this.sourceBuffer[index];
+                silent = phase < this.loopStart || phase >= this.loopEnd;
             }
+            const sample = silent ? 0 : audio[Math.min(Math.floor(phase * audio.length), audio.length - 1)];
 
             this.inputBuffer[this.inputWriteIndex++] = sample;
 
