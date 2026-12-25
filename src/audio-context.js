@@ -74,3 +74,12 @@ export function deriveLoopBeats(durationSec, sourceBpm) {
     // ~5.7% tolerance — beyond that the metadata doesn't describe this audio.
     return err < 0.08 ? beats : null;
 }
+
+// Shared clock: every track, the clock bar and the recorder read their position from here.
+export const beatAt = time => state.anchorBeat + (time - state.anchorTime) * state.bpm / 60;
+
+// Audio time of the first downbeat at or after `time`.
+export function nextDownbeat(time) {
+    const beat = Math.ceil(beatAt(Math.max(time, state.anchorTime)) / state.beatsPerCycle) * state.beatsPerCycle;
+    return state.anchorTime + (beat - state.anchorBeat) * 60 / state.bpm;
+}

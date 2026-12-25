@@ -37,30 +37,17 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
         super();
 
         // ─── Clock & buffer state ───────────────────────────────────────────
-        this.bpm = 120;
-        this.beatsPerCycle = 4;
-        // Musical length of this track's buffer in beats. When set, the buffer
-        // spans exactly this many beats of the transport, so retempoing is a
-        // pure function of (bpm, loopBeats) and never mutates the samples.
-        // null → fall back to the global cycle length (unmetered material).
-        this.loopBeats = null;
+        // { bpm, beatsPerCycle, loopBeats, anchorBeat, anchorTime }. A track's position is
+        // always computed from this shared clock, never accumulated, so tracks can't drift.
+        // loopBeats is the buffer's musical length; null falls back to one global cycle.
+        this.clock = null;
+        this.pendingClock = null; // takes over at its anchorTime (a downbeat)
+        this._prevCycle = 0;
         this.sourceBuffer = null; // Float32Array of raw PCM samples
         this.loopStart = 0;       // sample index
         this.loopEnd = 0;         // sample index (exclusive)
         this.clockMod = null;     // { speedMultiplier, isReversed }
         this.playing = false;
-        // Running transport phase in [0,1), advanced sample-by-sample using the
-        // CURRENT rate rather than recomputed from absolute currentTime*rate.
-        // This is what keeps bpm/clock-mult/reverse changes phase-continuous
-        // (no jump) instead of instantly remapping the whole timeline. Only
-        // re-anchored to the absolute grid on 'play', so a stopped track still
-        // rejoins the shared clock at the correct grid position.
-        this.phase = 0;
-        this.seqPhase = 0;
-        this._prevGlobalPhase = 0;
-        this.pendingBpm = null;
-        this.pendingBeatsPerCycle = null;
-        this.pendingLoopBeats = null;
 
         this.uiBands  = 256;
         this.uiArray  = new Float32Array(this.uiBands); // post-DSL magnitudes
@@ -96,11 +83,10 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
         this.seqNaturalSamples = 0; // pattern length at the slices' original rate
 
         // Quantised evaluation: a pending DSL update waits here until the next
-        // downbeat (seqPhase crossing 0) before being applied, so live edits
+        // downbeat before being applied, so live edits
         // never cause mid-bar glitches. Flushed by posting 'applyPending' back
         // to the main thread, which calls sendCompiledDSLToWorklet() immediately.
         this.pendingUpdate   = null;
-        this._prevSeqPhase   = 0;
 
         // General frame-level parameter system.
         // Any method with dynamic arguments registers its expressions here;
@@ -164,13 +150,10 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
                 this.loopEnd = event.data.loopEnd;
             } else if (event.data.type === 'updateClock') {
                 if (this.playing) {
-                    this.pendingBpm = event.data.bpm;
-                    this.pendingBeatsPerCycle = event.data.beatsPerCycle;
-                    this.pendingLoopBeats = event.data.loopBeats ?? null;
+                    this.pendingClock = event.data;
                 } else {
-                    this.bpm = event.data.bpm;
-                    this.beatsPerCycle = event.data.beatsPerCycle;
-                    this.loopBeats = event.data.loopBeats ?? null;
+                    this.clock = event.data;
+                    this.pendingClock = null;
                 }
             } else if (event.data.type === 'updateClockMod') {
                 this.clockMod = event.data.clockMod;
@@ -205,17 +188,6 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
                 }
             } else if (event.data.type === 'play') {
                 this.playing = true;
-                // Re-anchor to the absolute grid so a track that was stopped
-                // rejoins other still-playing tracks in correct phase.
-                const beatsPerLoop = (this.loopBeats > 0) ? this.loopBeats : this.beatsPerCycle;
-                const cyclesPerSecond = (this.bpm / 60) / beatsPerLoop;
-                const { speedMultiplier = 1.0 } = this.clockMod || {};
-                let p = (currentTime * cyclesPerSecond * speedMultiplier) % 1.0;
-                if (p < 0) p += 1.0;
-                this.phase = p;
-                let sp = (currentTime * this._seqCyclesPerSecond(cyclesPerSecond) * speedMultiplier) % 1.0;
-                if (sp < 0) sp += 1.0;
-                this.seqPhase = sp;
             } else if (event.data.type === 'stop') {
                 this.playing = false;
                 this.olaBuffer.fill(0);
@@ -275,16 +247,12 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
         this.seqNaturalSamples = hasSlices ? total : 0;
     }
 
-    // Pattern repeats per second. Slices play at the same tempo-snapped rate as
-    // the plain loop (one full buffer per cycle), so a pattern covering the whole
-    // buffer spans exactly one cycle and a shorter/longer one repeats faster/slower
-    // in proportion, instead of being stretched to fill a cycle.
-    _seqCyclesPerSecond(cyclesPerSecond) {
-        if (this.seqIndices && this.seqIndices.length > 0 && !this.seqBounds) {
-            this._rebuildSeqBounds();
-        }
-        if (!this.seqNaturalSamples || !this.sourceBuffer) return cyclesPerSecond;
-        return cyclesPerSecond * this.sourceBuffer.length / this.seqNaturalSamples;
+    // Pattern repeats per loop. Slices play at the same tempo-snapped rate as the
+    // plain loop, so a pattern covering the whole buffer repeats once per loop and a
+    // shorter/longer one repeats faster/slower in proportion.
+    _seqRepeatsPerLoop() {
+        if (!this.seqNaturalSamples) return 1;
+        return this.sourceBuffer.length / this.seqNaturalSamples;
     }
 
     // Largest step index whose boundary is at or before phase (phase in [0,1)).
@@ -303,7 +271,7 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
     process(inputs, outputs, parameters) {
         const output = outputs[0][0];
 
-        if (!this.sourceBuffer || !this.playing) {
+        if (!this.sourceBuffer || !this.playing || !this.clock) {
             if (output) output.fill(0);
             return true;
         }
@@ -323,9 +291,13 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
         this.olaBuffer.copyWithin(0, 128, this.fftSize);
         this.olaBuffer.fill(0, this.fftSize - 128, this.fftSize);
 
-        // 3. Generate 128 samples via declarative clock phase → buffer index
-        const beatsPerLoop = (this.loopBeats > 0) ? this.loopBeats : this.beatsPerCycle;
-        const cyclesPerSecond = (this.bpm / 60) / beatsPerLoop;
+        // 3. Generate 128 samples via shared clock position → buffer index
+        if (this.pendingClock && currentTime >= this.pendingClock.anchorTime) {
+            this.clock = this.pendingClock;
+            this.pendingClock = null;
+        }
+        const { bpm, beatsPerCycle, loopBeats, anchorBeat, anchorTime } = this.clock;
+        const beat = anchorBeat + (currentTime - anchorTime) * bpm / 60;
         const { speedMultiplier = 1.0, isReversed = false } = this.clockMod || {};
 
         // When seq() is active but no manual slices have been detected,
@@ -348,50 +320,35 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
             this._rebuildSeqBounds();
         }
 
-        const seqCyclesPerSecond = this._seqCyclesPerSecond(cyclesPerSecond);
-
-        // ── Quantised evaluation: flush pending DSL update on downbeat ──────
-        // We detect the downbeat by watching the global clock phase wrap from a 
-        // value near 1 back to near 0 during this 128-sample block. When detected, 
-        // tell the main thread to apply the compiled DSL immediately.
-        
-        const globalCyclesPerSecond = (this.bpm / 60) / this.beatsPerCycle;
-        const globalPhase = (currentTime * globalCyclesPerSecond) % 1.0;
-        const globalDownbeat = this._prevGlobalPhase > 0.5 && globalPhase < 0.5;
-
-        if (this.pendingUpdate && globalDownbeat) {
+        // Ask the main thread to flush a pending DSL update on the global downbeat.
+        const cycle = Math.floor(beat / beatsPerCycle);
+        if (this.pendingUpdate && cycle !== this._prevCycle) {
             this.port.postMessage({ type: 'applyPending' });
             this.pendingUpdate = null;
         }
+        this._prevCycle = cycle;
 
-        if (globalDownbeat && this.pendingBpm !== null) {
-            this.bpm = this.pendingBpm;
-            this.beatsPerCycle = this.pendingBeatsPerCycle;
-            this.loopBeats = this.pendingLoopBeats;
-            this.pendingBpm = null;
-            this.pendingBeatsPerCycle = null;
-            this.pendingLoopBeats = null;
-        }
-        
-        this._prevGlobalPhase = globalPhase;
+        const isSeq = this.seqIndices && this.seqIndices.length > 0;
+        // A reversed plain loop runs backwards; a reversed seq() reverses each slice instead.
+        const repeatsPerBeat = speedMultiplier / (loopBeats > 0 ? loopBeats : beatsPerCycle)
+            * (isSeq ? this._seqRepeatsPerLoop() : isReversed ? -1 : 1);
+        // The nudge stops rounding from repeating/skipping samples at exactly natural speed.
+        const startPhase = beat * repeatsPerBeat + 1e-9;
+        const phaseInc = repeatsPerBeat * bpm / 60 / sampleRate;
 
         for (let i = 0; i < 128; i++) {
             let sample;
 
-            if (this.seqIndices && this.seqIndices.length > 0) {
-                // ─ Seq mode: one full pattern spans exactly one clock cycle ─
-                // Phase is integrated sample-by-sample from the current rate
-                // (not recomputed from absolute time), so bpm/clock-mult
-                // changes don't cause a jump mid-pattern.
-                this.seqPhase += (seqCyclesPerSecond * speedMultiplier) / sampleRate;
-                this.seqPhase -= Math.floor(this.seqPhase);
-                const cyclePhase = this.seqPhase;
+            let phase = startPhase + i * phaseInc;
+            phase -= Math.floor(phase);
 
-                const stepIdx   = this._seqStepAt(cyclePhase);
+            if (isSeq) {
+                // ─ Seq mode ─
+                const stepIdx   = this._seqStepAt(phase);
                 const stepStart = this.seqBounds[stepIdx];
                 const stepSpan  = this.seqBounds[stepIdx + 1] - stepStart;
                 // Progress through the current step, 0 → 1
-                const withinStep = stepSpan > 0 ? (cyclePhase - stepStart) / stepSpan : 0;
+                const withinStep = stepSpan > 0 ? (phase - stepStart) / stepSpan : 0;
 
                 const stepItem = this.seqIndices[stepIdx];
                 const isObj    = typeof stepItem === 'object' && stepItem !== null;
@@ -414,18 +371,8 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
                     sample = 0;
                 }
             } else {
-                // ─ Classic clock-phase mode (respects loopStart/loopEnd gate) ─
-                // Phase is integrated sample-by-sample from the current rate,
-                // signed by direction, so bpm/clock-mult/reverse changes
-                // continue smoothly from the current position instead of
-                // jumping (reverse simply flips the direction of travel from
-                // here, rather than mirroring to 1-phase).
-                const inc = (cyclesPerSecond * speedMultiplier) / sampleRate;
-                this.phase += isReversed ? -inc : inc;
-                this.phase -= Math.floor(this.phase);
-                const bufferPhase = this.phase;
-
-                let sampleIndex = Math.floor(bufferPhase * this.sourceBuffer.length);
+                // ─ Plain loop (respects loopStart/loopEnd gate) ─
+                let sampleIndex = Math.floor(phase * this.sourceBuffer.length);
                 sampleIndex = Math.max(0, Math.min(sampleIndex, this.sourceBuffer.length - 1));
 
                 if (sampleIndex < this.loopStart || sampleIndex >= this.loopEnd) {

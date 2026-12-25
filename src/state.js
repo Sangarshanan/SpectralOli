@@ -8,6 +8,8 @@ export const state = {
     rafRunning:     false,
     bpm:            80,
     beatsPerCycle:  4,
+    anchorBeat:     0, // the shared clock reads anchorBeat at audio time anchorTime
+    anchorTime:     0,
 
 // Master spectrogram buffers
     masterW:        900,

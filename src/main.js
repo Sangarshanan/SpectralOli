@@ -10,7 +10,7 @@ import {
 import { initMasterCanvas } from './spectrogram.js';
 import { drawTrackWaveform, sendSlicesToWorklet } from './waveform.js';
 import { handleSvgDragMove, handleSvgDragEnd } from './overlay.js';
-import { startAllTracks, stopAllTracks, sendClockToWorklet } from './playback.js';
+import { startAllTracks, stopAllTracks, setClock } from './playback.js';
 import { applyTrackCode } from './track-dom.js';
 import { createTrack, addTrackFromArrayBuffer } from './tracks.js';
 import { updatePlayButton } from './navigator.js';
@@ -91,27 +91,18 @@ applyTheme('dark');
 
 // BPM & beats-per-cycle inputs
 
-function broadcastClock() {
-    for (const track of state.tracks.values()) {
-        sendClockToWorklet(track);
-    }
-}
-
 bpmInput?.addEventListener('change', () => {
-    state.bpm = Math.max(1, parseInt(bpmInput.value) || 80);
-    broadcastClock();
+    setClock(Math.max(1, parseInt(bpmInput.value) || 80), state.beatsPerCycle);
     freesoundModal?.syncBpmFromGlobal();
 });
 bpmInput?.addEventListener('keydown', e => {
     if (e.key === 'Enter') {
-        state.bpm = Math.max(1, parseInt(bpmInput.value) || 80);
-        broadcastClock();
+        setClock(Math.max(1, parseInt(bpmInput.value) || 80), state.beatsPerCycle);
         freesoundModal?.syncBpmFromGlobal();
     }
 });
 beatsInput?.addEventListener('input', () => {
-    state.beatsPerCycle = Math.max(1, parseInt(beatsInput.value) || 4);
-    broadcastClock();
+    setClock(state.bpm, Math.max(1, parseInt(beatsInput.value) || 4));
 });
 
 // Global Ctrl+Enter (apply on selected track)

@@ -2,6 +2,7 @@ import { UI_BANDS, TRACK_SPEC_W, TRACK_SPEC_H, DEFAULT_NYQUIST } from './constan
 import { LUTS } from './palette.js';
 import { masterCanvas, masterStack, paletteSelect } from './dom.js';
 import { state } from './state.js';
+import { beatAt } from './audio-context.js';
 
 // Pre-computed pixel row bounds per frequency band, packed as [top, bottom] pairs.
 function computeBandRows(height) {
@@ -181,8 +182,8 @@ function updateClockUI() {
     if (!state.audioCtx) return;
     if (clockFillEl === undefined) clockFillEl = document.getElementById('global-clock-fill');
     if (!clockFillEl) return;
-    const cyclesPerSecond = (state.bpm / 60) / state.beatsPerCycle;
-    const masterPhase = (state.audioCtx.currentTime * cyclesPerSecond) % 1.0;
+    const cycles = beatAt(state.audioCtx.currentTime) / state.beatsPerCycle;
+    const masterPhase = cycles - Math.floor(cycles);
     clockFillEl.style.transform = `scaleX(${masterPhase})`;
 }
 
