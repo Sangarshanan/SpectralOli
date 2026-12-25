@@ -1,6 +1,13 @@
 import FFT from './vendor/fft.js';
 
-const CANVAS_EFFECT_PARAMS = {
+const EFFECT_PARAMS = {
+    updateGranulate: {
+        flag: 'granFx',
+        params: [
+            ['granScatter', 'scatter', '0.5', [0, 1]],
+            ['granMix', 'mix', '0.8', [0, 1]],
+        ],
+    },
     updateScale: {
         flag: 'scaleFx',
         params: [
@@ -62,7 +69,8 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
         this.userFunc = (mag) => mag;
         this.eval2D = false;
 
-        // Spectral granulator state (null when inactive)
+        // Spectral granulator: on/off, and its frame history (null when inactive)
+        this.granFx = false;
         this.gran = null;
 
         // Scale / Rotate / Skew / Transpose 2D canvas warp state (false when inactive)
@@ -123,8 +131,8 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
                 }
             } else if (event.data.type === 'updateFFT') {
                 if (event.data.size !== this.fftSize) this._initFFT(event.data.size); // already validated by the DSL
-            } else if (Object.prototype.hasOwnProperty.call(CANVAS_EFFECT_PARAMS, event.data.type)) {
-                this._updateCanvasEffect(CANVAS_EFFECT_PARAMS[event.data.type], event.data.params);
+            } else if (Object.prototype.hasOwnProperty.call(EFFECT_PARAMS, event.data.type)) {
+                this._updateEffect(EFFECT_PARAMS[event.data.type], event.data.params);
             } else if (event.data.type === 'setBuffer') {
                 this.sourceBuffer = new Float32Array(event.data.buffer);
                 this._restartSTFT();
@@ -140,24 +148,6 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
                 }
             } else if (event.data.type === 'updateClockMod') {
                 this.clockMod = event.data.clockMod;
-            } else if (event.data.type === 'updateGranulate') {
-                const p = event.data.params;
-                if (!p) {
-                    this.gran = null;
-                } else {
-                    const framesPerSecond = sampleRate / this.hopSize;
-                    const poolFrames = Math.max(4, Math.round(2 * framesPerSecond)); // the last 2 s
-                    this.gran ??= {
-                        pool: new Float32Array(poolFrames * (this.fftSize / 2 + 1)),
-                        poolFrames,
-                        writeIdx: 0,
-                        grainReadIdx: 0,
-                        grainPhase: 0,
-                        grainPeriodFrames: Math.max(1, Math.round(0.08 * framesPerSecond)), // 80 ms
-                    };
-                    this.gran.scatter = Math.max(0, Math.min(1, Number(p.scatter)));
-                    this.gran.mix = Math.max(0, Math.min(1, Number(p.mix)));
-                }
             } else if (event.data.type === 'play') {
                 this.playing = true;
                 this._restartSTFT();
@@ -367,15 +357,26 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
         }
 
         // C1.5. Spectral granulation
-        if (this.gran) {
-            const g = this.gran;
+        if (!this.granFx) {
+            this.gran = null;
+        } else {
+            const framesPerSecond = sampleRate / this.hopSize;
+            const poolFrames = Math.max(4, Math.round(2 * framesPerSecond)); // the last 2 s
+            const g = this.gran ??= {
+                pool: new Float32Array(poolFrames * numBins),
+                poolFrames,
+                writeIdx: 0,
+                grainReadIdx: 0,
+                grainPhase: 0,
+                grainPeriodFrames: Math.max(1, Math.round(0.08 * framesPerSecond)), // 80 ms
+            };
             g.pool.set(this.modMags, g.writeIdx * numBins);
             g.writeIdx = (g.writeIdx + 1) % g.poolFrames;
             // Advance grain phase; pick a new grain position when period elapses
             g.grainPhase++;
             if (g.grainPhase >= g.grainPeriodFrames) {
                 g.grainPhase = 0;
-                if (Math.random() < g.scatter) {
+                if (Math.random() < this._paramVals.granScatter) {
                     // Float: jump to a random frame in the pool
                     g.grainReadIdx = Math.floor(Math.random() * g.poolFrames);
                 }
@@ -383,7 +384,7 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
             }
             // Mix grain frame into modMags according to mix
             const grainBase = g.grainReadIdx * numBins;
-            const m = g.mix;
+            const m = this._paramVals.granMix;
             for (let k = 0; k < numBins; k++) {
                 this.modMags[k] = m * g.pool[grainBase + k] + (1 - m) * this.modMags[k];
             }
@@ -688,9 +689,9 @@ class SpectralCoderProcessor extends AudioWorkletProcessor {
         catch { return () => 0; }
     }
 
-    // Register or remove one canvas effect's dynamic parameters. Expressions
+    // Register or remove one effect's dynamic parameters. Expressions
     // are still compiled once per port message and evaluated once per frame.
-    _updateCanvasEffect({ flag, params }, values) {
+    _updateEffect({ flag, params }, values) {
         if (!values) {
             this[flag] = false;
             for (const [key] of params) delete this._paramFuncs[key];
