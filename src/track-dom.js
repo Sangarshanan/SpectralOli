@@ -2,7 +2,7 @@ import { TRACK_SPEC_W, TRACK_SPEC_H, TRACK_WAVE_W, TRACK_WAVE_H } from './consta
 import { trackLanes, trackNavigator } from './dom.js';
 import { state } from './state.js';
 import { tryCompileDSL, parse, hasSeqStatement } from './dsl.js';
-import { setupWaveformDrag, drawTrackWaveform, sendSlicesToWorklet } from './waveform.js';
+import { setupWaveformDrag, drawTrackWaveform } from './waveform.js';
 import { detectSlices } from './slicer.js';
 
 import { renderTrackOverlay } from './overlay.js';
@@ -575,31 +575,13 @@ export function applyTrackCode(track) {
         }
         if (newSlices) {
             track.slices = newSlices;
-            drawTrackWaveform(track);
-            sendSlicesToWorklet(track);
-
-            // Re-compile DSL now that track.slices is populated so seq() uses the true slice count
-            const recompiled = tryCompileDSL(src);
-            if (!recompiled.error) {
-                code = recompiled.code;
-                seqIndices = recompiled.seqIndices;
-                clockMod = recompiled.clockMod;
-                granulate = recompiled.granulate;
-                scale = recompiled.scale;
-                rotate = recompiled.rotate;
-                skew = recompiled.skew;
-                transpose = recompiled.transpose;
-                requiresCanvasPool = recompiled.requiresCanvasPool;
-                eval2D = recompiled.eval2D;
-            }
         }
     } else if (!pendingSlice) {
         // No slicing directive in code → remove any existing slices
-        if (track.slices !== null) {
-            track.slices = null;
-            sendSlicesToWorklet(track);
-        }
+        track.slices = null;
     }
+    // Compile again so seq() counts the new slices.
+    seqIndices = tryCompileDSL(src).seqIndices;
 
     track.clockMod = clockMod;
     // Use scheduleDSLUpdate so the audio-engine swap happens at the next

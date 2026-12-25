@@ -2,7 +2,7 @@ import { UI_BANDS, TRACK_SPEC_W } from './constants.js';
 import { state } from './state.js';
 import { ensureAudioCtx, deriveLoopBeats } from './audio-context.js';
 import { tryCompileDSL } from './dsl.js';
-import { drawTrackWaveform, sendSlicesToWorklet } from './waveform.js';
+import { drawTrackWaveform } from './waveform.js';
 import { updatePlayButton, updateNavigator, scrollToTrack } from './navigator.js';
 import { updateMuteSolo, sendClockToWorklet, sendCompiledDSLToWorklet, startSingleTrack, stopAllTracks } from './playback.js';
 
@@ -184,7 +184,6 @@ export async function duplicateTrack(sourceTrackId) {
     newTrack.activeSliceIndices = src.activeSliceIndices ? new Set(src.activeSliceIndices) : null;
     if (src.slices) newTrack.slices = src.slices.map(s => ({ ...s }));
     drawTrackWaveform(newTrack);
-    if (newTrack.slices) sendSlicesToWorklet(newTrack);
 
     newTrack.workletNode.port.postMessage({
         type: 'updateLoopPoints',

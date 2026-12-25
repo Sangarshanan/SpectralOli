@@ -2,6 +2,7 @@ import { playBtn, trackNavigator } from './dom.js';
 import { state } from './state.js';
 import { drawLoop } from './spectrogram.js';
 import { CLOCK_DEFAULTS } from './dsl.js';
+import { sendSlicesToWorklet } from './waveform.js';
 import { beatAt, nextDownbeat } from './audio-context.js';
 
 // Clock: a track spans its own musical length (loopBeats) instead of the global
@@ -53,6 +54,7 @@ export function sendCompiledDSLToWorklet(track, compiled) {
     port.postMessage({ type: 'updateRotate', params: rotate ?? null });
     port.postMessage({ type: 'updateSkew', params: skew ?? null });
     port.postMessage({ type: 'updateTranspose', params: transpose ?? null });
+    sendSlicesToWorklet(track);
     port.postMessage({ type: 'updateSeq', indices: seqIndices ?? null });
 }
 
@@ -62,6 +64,7 @@ export function sendCompiledDSLToWorklet(track, compiled) {
 export function scheduleDSLUpdate(track, compiled, wasAlreadyPlaying = false) {
     if (!wasAlreadyPlaying) {
         // Not running yet — apply now rather than waiting for a downbeat that won't come.
+        track.pendingCompiledDSL = null; // an older update may still be waiting from before a stop
         sendCompiledDSLToWorklet(track, compiled);
         return;
     }
