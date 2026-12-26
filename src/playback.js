@@ -17,7 +17,10 @@ export function sendClockToWorklet(track, rendered) {
 // Changes the tempo, the beats per bar or a loop's length on the next downbeat, once every
 // loop is rendered for it. The beat count carries on, so all tracks change together.
 let wanted = { bpm: state.bpm, beatsPerCycle: state.beatsPerCycle };
-export async function setClock(change) {
+export let clockReady; // resolves once the latest change is in place
+export const setClock = change => clockReady = changeClock(change);
+
+async function changeClock(change) {
     const clock = wanted = { ...wanted, ...change };
     const loops = new Map();
     for (const track of state.tracks.values()) { // also visits tracks added while it waits

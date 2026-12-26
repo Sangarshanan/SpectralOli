@@ -16,17 +16,15 @@ const run = (job, audioBuffer, options) => new Promise((resolve, reject) => {
 export const findSlices = (audioBuffer, options) => run('findSlices', audioBuffer, options);
 
 // Cuts the audio down to the part that loops, and works out how many beats that is unless
-// `beats` says so. `hintBpm` is the tempo its name or description claims. A single hit gets
-// whole bars to itself and no onsets, which means it is never stretched.
+// `beats` says so. `hintBpm` is the tempo its name or description claims. The count must not
+// depend on the project's tempo, or loops would play differently after a tempo change than
+// when loaded at that tempo. A single hit gets whole bars to itself and no onsets, which
+// means it is never stretched.
 export async function findLoop(audioBuffer, options) {
     const { start, end, beats, onsets } = await run('analyse', audioBuffer, options);
     const { sampleRate } = audioBuffer, beatsPerSample = state.bpm / 60 / sampleRate;
     let length = end - start, loopBeats = beats;
-    if (beats) {
-        // A loop that would play over 1.5x faster or slower goes in half or double time instead.
-        const octaves = Math.log2(length * beatsPerSample / beats);
-        if (Math.abs(octaves) > Math.log2(1.5)) loopBeats *= 2 ** Math.round(octaves);
-    } else {
+    if (!beats) {
         loopBeats = Math.ceil(length * beatsPerSample / state.beatsPerCycle) * state.beatsPerCycle;
         length = Math.round(loopBeats / beatsPerSample);
     }

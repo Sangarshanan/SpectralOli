@@ -113,7 +113,7 @@ async function init() {
         const raw = await resp.arrayBuffer();
         await ensureAudioCtx();
         const buffer = await state.audioCtx.decodeAudioData(raw);
-        await createTrack(await findLoop(buffer), 'amen_break');
+        await createTrack(await findLoop(buffer, { beats: 4 }), 'amen_break'); // half time suits 80 BPM
     } catch {
         updatePlayButton();
     }
