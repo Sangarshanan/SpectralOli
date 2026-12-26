@@ -3,7 +3,8 @@ export function setupFileImport({ dropZone, fileInput, addTrackFromArrayBuffer }
         for (const file of files) {
             if (!file.type.startsWith('audio/') && !/\.(wav|mp3|ogg|flac|aac|m4a|webm)$/i.test(file.name)) continue;
             try {
-                await addTrackFromArrayBuffer(await file.arrayBuffer(), file.name.replace(/\.[^/.]+$/, ''));
+                const bpm = file.name.match(/(\d{2,3})[\s_-]?bpm/i)?.[1]; // sample packs often name it
+                await addTrackFromArrayBuffer(await file.arrayBuffer(), file.name.replace(/\.[^/.]+$/, ''), bpm);
             } catch (err) {
                 console.error('Failed to decode audio:', err);
             }

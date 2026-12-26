@@ -331,7 +331,8 @@ body {
 .track-lane.collapsed .track-code-wrap,
 .track-lane.collapsed .track-waveform,
 .track-lane.collapsed .track-buttons,
-.track-lane.collapsed .track-license {
+.track-lane.collapsed .track-license,
+.track-lane.collapsed .track-beats {
     display: none;
 }
 
@@ -507,6 +508,19 @@ body {
 .track-license:hover {
     color: #00ff88;
     text-decoration: underline;
+}
+
+.track-beats {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.65rem;
+    color: #6a887b;
+}
+
+.track-beats .btn-action {
+    padding: 0;
+    font: inherit;
 }
 
 /* ── Spectrogram Column ── */
