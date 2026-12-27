@@ -21,7 +21,6 @@ const TRANSFORMS = {
 };
 export const TRANSFORM_NAMES = Object.keys(TRANSFORMS);
 const PATTERN_OPS = new Set(Object.keys(PatternOps).filter(k => k !== 'seq'));
-export const CLOCK_DEFAULTS = { speedMultiplier: 1.0, isReversed: false };
 
 // Tokenizer
 

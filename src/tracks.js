@@ -1,13 +1,11 @@
 import { UI_BANDS, TRACK_SPEC_W } from './constants.js';
 import { state } from './state.js';
-import { ensureAudioCtx, deriveLoopBeats } from './audio-context.js';
-import { tryCompileDSL } from './dsl.js';
+import { ensureAudioCtx } from './audio-context.js';
+import { findLoop, renderLoop } from './warp.js';
 import { drawTrackWaveform, sendLoopPointsToWorklet } from './waveform.js';
 import { updatePlayButton, updateNavigator, scrollToTrack } from './navigator.js';
 import { updateMuteSolo, sendClockToWorklet, sendCompiledDSLToWorklet, startSingleTrack, stopAllTracks } from './playback.js';
-
-// Note: buildTrackDOM / applyTrackCode are imported from track-dom.js, which in turn
-import { buildTrackDOM, unobserveTrackLane } from './track-dom.js';
+import { buildTrackDOM, unobserveTrackLane, applyTrackCode } from './track-dom.js';
 import { setTrackCode } from './code-editor.js';
 
 // Track creation
@@ -18,8 +16,13 @@ function createTrackId() {
         : `t-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-export async function createTrack(audioBuffer, name, initialVolume = 1, license = null) {
-    await ensureAudioCtx();
+// `loop` is what findLoop() returns.
+export async function createTrack(loop, name, initialVolume = 1, license = null) {
+    let bpm, rendered;
+    while (bpm !== state.bpm) { // again if the tempo changes while rendering
+        bpm = state.bpm;
+        rendered = await renderLoop(loop, bpm);
+    }
 
     const id = createTrackId();
 
@@ -61,8 +64,7 @@ export async function createTrack(audioBuffer, name, initialVolume = 1, license 
         id,
         name: name || 'untitled',
         license,
-        audioBuffer,
-        loopBeats: null,
+        ...loop, // audioBuffer, loopBeats, onsets
         workletNode,
         gainNode,
         volume: initialVolume,
@@ -76,7 +78,6 @@ export async function createTrack(audioBuffer, name, initialVolume = 1, license 
         visPostData,
         dragging: null,
         collapsed: false,
-        clockMod: null,
         isPlaying: false,
         slices: null,
         activeSliceIndices: null,
@@ -85,10 +86,8 @@ export async function createTrack(audioBuffer, name, initialVolume = 1, license 
 
     state.tracks.set(id, track);
 
-    const { buffer } = new Float32Array(audioBuffer.getChannelData(0));
-    workletNode.port.postMessage({ type: 'setBuffer', buffer }, [buffer]);
     sendLoopPointsToWorklet(track);
-    sendClockToWorklet(track);
+    sendClockToWorklet(track, rendered);
     buildTrackDOM(track);
     drawTrackWaveform(track);
     updatePlayButton();
@@ -131,24 +130,15 @@ export async function duplicateTrack(sourceTrackId) {
         if (m) copyNum = Math.max(copyNum, (parseInt(m[1]) || 1) + 1);
     }
 
-    const newTrack = await createTrack(src.audioBuffer, `${baseName} (${copyNum})`, 1, src.license);
-    newTrack.loopBeats = src.loopBeats;
-    sendClockToWorklet(newTrack);
+    const { audioBuffer, loopBeats, onsets } = src;
+    const newTrack = await createTrack({ audioBuffer, loopBeats, onsets }, `${baseName} (${copyNum})`, 1, src.license);
 
     newTrack.loopStartRatio = src.loopStartRatio;
     newTrack.loopEndRatio = src.loopEndRatio;
-    newTrack.activeSliceIndices = src.activeSliceIndices;
-    if (src.slices) newTrack.slices = src.slices.map(s => ({ ...s }));
-    drawTrackWaveform(newTrack);
     sendLoopPointsToWorklet(newTrack);
 
-    if (src.code) {
-        setTrackCode(newTrack.codeView, src.code);
-        newTrack.code = src.code;
-        const compiled = tryCompileDSL(src.code);
-        newTrack.clockMod = compiled.clockMod;
-        sendCompiledDSLToWorklet(newTrack, compiled);
-    }
+    setTrackCode(newTrack.codeView, src.code);
+    await applyTrackCode(newTrack, false); // redraws its waveform too
 
     scrollToTrack(newTrack.id);
 }
@@ -165,14 +155,8 @@ export async function addTrackFromArrayBuffer(rawArrayBuffer, trackName, sourceB
     await ensureAudioCtx();
     const buffer = await state.audioCtx.decodeAudioData(rawArrayBuffer);
 
-    // Tempo is matched at playback time from the loop's musical length, not
-    // baked into the samples here — so loading at 60 BPM then switching to 80
-    // sounds identical to loading at 80 directly.
-    const track = await createTrack(buffer, trackName, IMPORT_DEFAULT_VOLUME, license);
-    if (sourceBpm > 0) {
-        track.loopBeats = deriveLoopBeats(buffer.duration, sourceBpm);
-        sendClockToWorklet(track);
-    }
+    const loop = await findLoop(buffer, { hintBpm: sourceBpm });
+    const track = await createTrack(loop, trackName, IMPORT_DEFAULT_VOLUME, license);
 
     // Do not automatically start playback when a new loop is added.
     scrollToTrack(track.id);
@@ -182,9 +166,7 @@ export async function addTrackFromArrayBuffer(rawArrayBuffer, trackName, sourceB
 // whose tempo may be unknown. Keep this entry point separate so recording can
 // join a running transport immediately without changing import behaviour.
 export async function addRecordedTrack(audioBuffer, trackName, loopBeats, startPlaying) {
-    const track = await createTrack(audioBuffer, trackName, IMPORT_DEFAULT_VOLUME);
-    track.loopBeats = loopBeats;
-    sendClockToWorklet(track);
+    const track = await createTrack(await findLoop(audioBuffer, { beats: loopBeats }), trackName, IMPORT_DEFAULT_VOLUME);
 
     if (startPlaying) startSingleTrack(track);
     scrollToTrack(track.id);

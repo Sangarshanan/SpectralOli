@@ -3,11 +3,10 @@ import { trackLanes } from './dom.js';
 import { state } from './state.js';
 import { tryCompileDSL, parse, hasSeqStatement, TRANSFORM_NAMES } from './dsl.js';
 import { setupWaveformDrag, drawTrackWaveform } from './waveform.js';
-import { detectSlices } from './slicer.js';
-
+import { findSlices } from './warp.js';
 import { renderTrackOverlay } from './overlay.js';
 import { updateNavigator, toggleCollapse, selectTrack } from './navigator.js';
-import { updateMuteSolo, startSingleTrack, scheduleDSLUpdate } from './playback.js';
+import { updateMuteSolo, startSingleTrack, scheduleDSLUpdate, setClock } from './playback.js';
 import { duplicateTrack, removeTrack } from './tracks.js';
 import { isMac } from './shortcuts.js';
 import { drawFreqAxis } from './spectrogram.js';
@@ -96,121 +95,77 @@ function formatLicense(license) {
     return license.startsWith('http') ? 'CC' : license;
 }
 
+// Creates an element with these properties and children.
+function el(tag, props, ...children) {
+    const element = Object.assign(document.createElement(tag), props);
+    element.append(...children);
+    return element;
+}
+
 export function buildTrackDOM(track) {
-    const lane = document.createElement('div');
-    lane.className = 'track-lane';
-    lane.dataset.trackId = track.id;
+    const canvas = (className, width, height) => el('canvas', { className, width, height });
 
     // Controls column
-    const controls = document.createElement('div');
-    controls.className = 'track-controls';
+    const header = el('div', { className: 'track-header' },
+        el('button', { className: 'btn-action btn-collapse', title: 'Collapse/expand track', onclick: () => toggleCollapse(track) },
+            el('span', { className: 'btn-collapse-icon', textContent: '▾' })),
+        el('input', { className: 'track-name', type: 'text', value: track.name, spellcheck: false, onchange: e => {
+            track.name = e.target.value;
+            updateNavigator();
+        } }),
+        el('button', { className: 'btn-action btn-duplicate', title: 'Duplicate track', textContent: '⎘', onclick: () => duplicateTrack(track.id) }),
+        el('button', { className: 'btn-action btn-remove', title: 'Remove track', textContent: '×', onclick: () => removeTrack(track.id) }),
+    );
 
-    const header = document.createElement('div');
-    header.className = 'track-header';
-
-    const collapseBtn = document.createElement('button');
-    collapseBtn.className = 'btn-action btn-collapse';
-    collapseBtn.title = 'Collapse/expand track';
-    collapseBtn.innerHTML = '<span class="btn-collapse-icon">▾</span>';
-    collapseBtn.addEventListener('click', () => toggleCollapse(track));
-
-    const nameInput = document.createElement('input');
-    nameInput.className = 'track-name';
-    nameInput.type = 'text';
-    nameInput.value = track.name;
-    nameInput.spellcheck = false;
-    nameInput.addEventListener('change', () => {
-        track.name = nameInput.value;
-        updateNavigator();
-    });
-
-    const dupBtn = document.createElement('button');
-    dupBtn.className = 'btn-action btn-duplicate';
-    dupBtn.title = 'Duplicate track';
-    dupBtn.textContent = '⎘';
-    dupBtn.addEventListener('click', () => duplicateTrack(track.id));
-
-    const removeBtn = document.createElement('button');
-    removeBtn.className = 'btn-action btn-remove';
-    removeBtn.title = 'Remove track';
-    removeBtn.textContent = '×';
-    removeBtn.addEventListener('click', () => removeTrack(track.id));
-
-    header.append(collapseBtn, nameInput, dupBtn, removeBtn);
-
-    const btnsRow = document.createElement('div');
-    btnsRow.className = 'track-buttons';
-
-    const muteBtn = document.createElement('button');
-    muteBtn.className = 'btn-mute';
-    muteBtn.textContent = 'M';
-    muteBtn.addEventListener('click', () => {
-        track.muted = !track.muted;
-        muteBtn.classList.toggle('active', track.muted);
+    const toggle = (className, textContent, flag) => el('button', { className, textContent, onclick: e => {
+        track[flag] = !track[flag];
+        e.currentTarget.classList.toggle('active', track[flag]);
         updateMuteSolo();
-    });
+    } });
+    const btnsRow = el('div', { className: 'track-buttons' },
+        toggle('btn-mute', 'M', 'muted'),
+        toggle('btn-solo', 'S', 'solo'),
+        el('input', { className: 'track-volume', type: 'range', min: 0, max: 1, step: 0.01, value: track.volume, oninput: e => {
+            track.volume = parseFloat(e.target.value);
+            updateMuteSolo();
+        } }),
+    );
 
-    const soloBtn = document.createElement('button');
-    soloBtn.className = 'btn-solo';
-    soloBtn.textContent = 'S';
-    soloBtn.addEventListener('click', () => {
-        track.solo = !track.solo;
-        soloBtn.classList.toggle('active', track.solo);
-        updateMuteSolo();
-    });
-
-    const volSlider = document.createElement('input');
-    volSlider.className = 'track-volume';
-    volSlider.type = 'range';
-    volSlider.min = '0';
-    volSlider.max = '1';
-    volSlider.step = '0.01';
-    volSlider.value = String(track.volume ?? 1);
-    volSlider.addEventListener('input', () => {
-        track.volume = parseFloat(volSlider.value);
-        updateMuteSolo();
-    });
-
-    btnsRow.append(muteBtn, soloBtn, volSlider);
-
-    const waveCanvas = document.createElement('canvas');
-    waveCanvas.className = 'track-waveform';
-    waveCanvas.width = TRACK_WAVE_W;
-    waveCanvas.height = TRACK_WAVE_H;
-    track.waveCanvas = waveCanvas;
-    track.waveCtx = waveCanvas.getContext('2d');
+    track.waveCanvas = canvas('track-waveform', TRACK_WAVE_W, TRACK_WAVE_H);
+    track.waveCtx = track.waveCanvas.getContext('2d');
     setupWaveformDrag(track);
 
-    controls.append(header, btnsRow, waveCanvas);
+    // How many beats the loop was read as, and a way to correct it.
+    const beatsLabel = el('span', { textContent: `${track.loopBeats} beats` });
+    const scaleBeats = (textContent, factor, title) => el('button', { className: 'btn-action', textContent, title, onclick: () => {
+        const beats = track.loopBeats * factor;
+        if (beats < 0.5 || beats > 512) return;
+        track.loopBeats = beats;
+        beatsLabel.textContent = `${beats} beats`;
+        setClock();
+    } });
+    const beatsRow = el('div', { className: 'track-beats' },
+        beatsLabel,
+        scaleBeats('÷2', 0.5, 'Plays too slowly: halve the beats'),
+        scaleBeats('×2', 2, 'Plays too fast: double the beats'),
+    );
+
+    const controls = el('div', { className: 'track-controls' }, header, btnsRow, track.waveCanvas, beatsRow);
 
     if (track.license) {
         const isUrl = typeof track.license === 'string' && track.license.startsWith('http');
-        const licenseEl = document.createElement(isUrl ? 'a' : 'span');
-        licenseEl.className = 'track-license';
-        if (isUrl) {
-            licenseEl.href = track.license;
-            licenseEl.target = '_blank';
-            licenseEl.rel = 'noopener noreferrer';
-        }
-        licenseEl.textContent = formatLicense(track.license);
-        licenseEl.title = `License: ${track.license}`;
-        controls.append(licenseEl);
+        controls.append(el(isUrl ? 'a' : 'span', {
+            className: 'track-license',
+            ...(isUrl && { href: track.license, target: '_blank', rel: 'noopener noreferrer' }),
+            textContent: formatLicense(track.license),
+            title: `License: ${track.license}`,
+        }));
     }
 
     // Spectrogram column
-    const specStack = document.createElement('div');
-    specStack.className = 'track-spectrogram-stack';
-
-    const preCanvas = document.createElement('canvas');
-    preCanvas.className = 'track-spec-pre';
-    preCanvas.width = TRACK_SPEC_W;
-    preCanvas.height = TRACK_SPEC_H;
+    const preCanvas = canvas('track-spec-pre', TRACK_SPEC_W, TRACK_SPEC_H);
     track.preCtx = preCanvas.getContext('2d');
-
-    const postCanvas = document.createElement('canvas');
-    postCanvas.className = 'track-spec-post';
-    postCanvas.width = TRACK_SPEC_W;
-    postCanvas.height = TRACK_SPEC_H;
+    const postCanvas = canvas('track-spec-post', TRACK_SPEC_W, TRACK_SPEC_H);
     track.postCtx = postCanvas.getContext('2d');
 
     const overlaySvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -234,22 +189,14 @@ export function buildTrackDOM(track) {
     for (let i = 3; i < track.preImgData.data.length; i += 4) track.preImgData.data[i] = 255;
 
     // Frequency axis is static content — drawn once here instead of every frame.
-    const axisCanvas = document.createElement('canvas');
-    axisCanvas.className = 'track-spec-axis';
-    axisCanvas.width = TRACK_SPEC_W;
-    axisCanvas.height = TRACK_SPEC_H;
+    const axisCanvas = canvas('track-spec-axis', TRACK_SPEC_W, TRACK_SPEC_H);
     axisCanvas.style.pointerEvents = 'none';
     drawFreqAxis(axisCanvas.getContext('2d'), TRACK_SPEC_W, TRACK_SPEC_H);
 
-    specStack.append(preCanvas, postCanvas, axisCanvas, overlaySvg);
+    const specStack = el('div', { className: 'track-spectrogram-stack' }, preCanvas, postCanvas, axisCanvas, overlaySvg);
 
     // Code column
-    const codeWrap = document.createElement('div');
-    codeWrap.className = 'track-code-wrap';
-
-    const editorHost = document.createElement('div');
-    editorHost.className = 'track-code';
-
+    const editorHost = el('div', { className: 'track-code' });
     const codeView = createTrackCodeEditor(editorHost, {
         onApply: () => { selectTrack(track.id); applyTrackCode(track); },
         onCursorActivity: () => updateGroup(),
@@ -259,8 +206,7 @@ export function buildTrackDOM(track) {
     let activeGroup = 'entries';
     let currentPage = 0;
 
-    const chipsRow = document.createElement('div');
-    chipsRow.className = 'snippet-chips';
+    const chipsRow = el('div', { className: 'snippet-chips' });
 
     const pick = (options) => options[Math.floor(Math.random() * options.length)];
 
@@ -378,31 +324,20 @@ export function buildTrackDOM(track) {
     }
 
     function renderSuggestions() {
-        chipsRow.innerHTML = '';
         const pages = SUGGESTION_GROUPS[activeGroup];
-        const totalPages = pages.length;
+        const chip = (domain, textContent, tooltip, onclick) => {
+            const button = el('button', { type: 'button', className: `snippet-chip chip-${domain}`, textContent, onclick });
+            button.dataset.tooltip = tooltip;
+            return button;
+        };
+        chipsRow.replaceChildren(...pages[currentPage].map(item => chip(item.domain, item.label, item.tooltip, () => insertSuggestion(item))));
 
-        for (const item of pages[currentPage]) {
-            const chip = document.createElement('button');
-            chip.type = 'button';
-            chip.className = `snippet-chip chip-${item.domain}`;
-            chip.textContent = item.label;
-            chip.setAttribute('data-tooltip', item.tooltip);
-            chip.addEventListener('click', () => insertSuggestion(item));
-            chipsRow.appendChild(chip);
-        }
-
-        if (totalPages > 1) {
-            const pageChip = document.createElement('button');
-            pageChip.type = 'button';
-            pageChip.className = 'snippet-chip chip-page';
-            pageChip.textContent = `› (${currentPage + 1}/${totalPages})`;
-            pageChip.setAttribute('data-tooltip', `Next page (${(currentPage + 1) % totalPages + 1}/${totalPages})`);
-            pageChip.addEventListener('click', () => {
-                currentPage = (currentPage + 1) % totalPages;
+        if (pages.length > 1) {
+            const next = (currentPage + 1) % pages.length;
+            chipsRow.append(chip('page', `› (${currentPage + 1}/${pages.length})`, `Next page (${next + 1}/${pages.length})`, () => {
+                currentPage = next;
                 renderSuggestions();
-            });
-            chipsRow.appendChild(pageChip);
+            }));
         }
     }
 
@@ -428,38 +363,25 @@ export function buildTrackDOM(track) {
     }
 
     renderSuggestions();
-    const hint = document.createElement('span');
-    hint.className = 'code-hint';
-    hint.textContent = `${isMac ? 'cmd' : 'ctrl'}+enter to apply · dsl or raw js`;
-
-    const errorSpan = document.createElement('span');
-    errorSpan.className = 'code-error';
-    track.errorSpan = errorSpan;
-
-    codeWrap.append(chipsRow, editorHost, errorSpan, hint);
+    track.errorSpan = el('span', { className: 'code-error' });
+    const hint = el('span', { className: 'code-hint', textContent: `${isMac ? 'cmd' : 'ctrl'}+enter to apply · dsl or raw js` });
+    const codeWrap = el('div', { className: 'track-code-wrap' }, chipsRow, editorHost, track.errorSpan, hint);
 
     // Assemble lane
-    lane.append(controls, specStack, codeWrap);
-    trackLanes.appendChild(lane);
-    track.el = lane;
+    track.el = el('div', { className: 'track-lane' }, controls, specStack, codeWrap);
+    track.el.dataset.trackId = track.id;
+    trackLanes.append(track.el);
     track.visible = true;
-    laneVisibilityObserver.observe(lane);
+    laneVisibilityObserver.observe(track.el);
 }
 
 export function unobserveTrackLane(track) {
     laneVisibilityObserver.unobserve(track.el);
 }
 
-// Apply DSL code to a track
-
-export function applyTrackCode(track) {
-    // The first Ctrl+Enter also starts the track, so its code applies immediately;
-    // on a track that is already playing it waits for the next downbeat.
-    const wasAlreadyPlaying = track.isPlaying;
-    if (!wasAlreadyPlaying) startSingleTrack(track);
-
-    state.activeTrack = track;
-
+// Applies the code in a track's editor. The first Cmd/Ctrl+Enter also starts the track.
+export async function applyTrackCode(track, start = true) {
+    const wasPlaying = state.playing;
     const src = getTrackCode(track.codeView).trim();
     let compiled = tryCompileDSL(src);
 
@@ -472,27 +394,23 @@ export function applyTrackCode(track) {
 
     // Slices always come from the code: without a slicing directive there are none.
     const { pendingSlice } = compiled;
-    if (!pendingSlice) {
-        track.slices = null;
-    } else if (pendingSlice.kind === 'equal') {
-        const total = track.audioBuffer.length;
+    let slices = null;
+    if (pendingSlice?.kind === 'equal') {
         const { n } = pendingSlice;
-        const chunkSize = Math.floor(total / n);
-        track.slices = Array.from({ length: n }, (_, i) => ({
-            start: i * chunkSize,
-            end: i === n - 1 ? total : (i + 1) * chunkSize,
-        }));
-    } else {
-        track.slices = detectSlices(track.audioBuffer, pendingSlice.fftSize, pendingSlice.kind);
+        slices = Array.from({ length: n }, (_, i) => ({ start: i / n, end: (i + 1) / n }));
+    } else if (pendingSlice) {
+        slices = await findSlices(track.audioBuffer, pendingSlice);
+        // Newer code may have been applied meanwhile, or the track removed.
+        if (track.code !== src || !state.tracks.has(track.id)) return;
     }
-    // Compile again so seq() counts the new slices.
-    compiled = tryCompileDSL(src);
+    track.slices = slices;
 
-    track.clockMod = compiled.clockMod;
-    // Use scheduleDSLUpdate so the audio-engine swap happens at the next
-    // downbeat rather than instantly mid-bar, preventing rhythmic glitches
-    // during live performance.
-    scheduleDSLUpdate(track, compiled, wasAlreadyPlaying);
+    // Compile again so seq() counts the new slices.
+    state.activeTrack = track;
+    compiled = tryCompileDSL(src);
+    scheduleDSLUpdate(track, compiled);
+    const stoppedMeanwhile = wasPlaying && !state.playing;
+    if (start && !track.isPlaying && !stoppedMeanwhile) startSingleTrack(track);
 
     renderTrackOverlay(track, parse(src));
 

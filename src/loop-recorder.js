@@ -1,5 +1,6 @@
 import { ensureAudioCtx, ensureLoopRecorderWorklet, nextDownbeat } from './audio-context.js';
 import { state } from './state.js';
+import { clockReady } from './playback.js';
 import { addRecordedTrack } from './tracks.js';
 
 const START_SAFETY_SECONDS = 0.25;
@@ -156,6 +157,7 @@ export function setupLoopRecorder({
                 },
             });
 
+            await clockReady; // a new tempo may still be rendering
             const bpm = state.bpm;
             const beatsPerCycle = state.beatsPerCycle;
             const barDuration = cycleDuration(bpm, beatsPerCycle);

@@ -15,6 +15,7 @@ import { applyTrackCode } from './track-dom.js';
 import { createTrack, addTrackFromArrayBuffer } from './tracks.js';
 import { updatePlayButton } from './navigator.js';
 import { ensureAudioCtx } from './audio-context.js';
+import { findLoop } from './warp.js';
 import { isApplyShortcut } from './shortcuts.js';
 
 // Viewport resize
@@ -61,12 +62,12 @@ playBtn.addEventListener('click', () => {
 
 // BPM & beats-per-cycle inputs
 
-bpmInput.addEventListener('change', () => {
-    setClock(Math.max(1, parseInt(bpmInput.value) || 80), state.beatsPerCycle);
+bpmInput.addEventListener('change', async () => {
+    await setClock({ bpm: Math.max(1, parseInt(bpmInput.value) || 80) });
     freesoundModal.syncBpmFromGlobal();
 });
 beatsInput.addEventListener('input', () => {
-    setClock(state.bpm, Math.max(1, parseInt(beatsInput.value) || 4));
+    setClock({ beatsPerCycle: Math.max(1, parseInt(beatsInput.value) || 4) });
 });
 
 // Global Ctrl+Enter (apply on selected track)
@@ -112,7 +113,7 @@ async function init() {
         const raw = await resp.arrayBuffer();
         await ensureAudioCtx();
         const buffer = await state.audioCtx.decodeAudioData(raw);
-        await createTrack(buffer, 'amen_break');
+        await createTrack(await findLoop(buffer, { beats: 4 }), 'amen_break'); // half time suits 80 BPM
     } catch {
         updatePlayButton();
     }
