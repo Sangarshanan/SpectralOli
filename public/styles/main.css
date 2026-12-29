@@ -1024,7 +1024,8 @@ body {
     font-weight: 500;
 }
 
-.fs-controls input {
+.fs-controls input,
+.fs-controls select {
     background: #111616;
     color: #d4dfdc;
     border: 1px solid #26322f;
@@ -1034,7 +1035,8 @@ body {
     font-size: 0.86rem;
 }
 
-.fs-controls input:focus {
+.fs-controls input:focus,
+.fs-controls select:focus {
     outline: none;
     border-color: #00ff88;
 }
@@ -1074,6 +1076,13 @@ body {
     min-height: 0;
     width: 100%;
     aspect-ratio: 1000 / 560;
+    cursor: grab;
+    touch-action: none;
+    user-select: none;
+}
+
+.fs-map:active {
+    cursor: grabbing;
 }
 
 .fs-map circle {
@@ -1090,6 +1099,58 @@ body {
     opacity: 1;
     stroke: #fff;
     stroke-width: 3;
+}
+
+.fs-legend,
+.fs-legend > div {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 12px;
+}
+
+.fs-legend {
+    flex-shrink: 0;
+    justify-content: space-between;
+    padding: 6px 14px;
+    font-size: 0.72rem;
+    color: #7d9a90;
+}
+
+.fs-keys {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+
+.fs-keys .fs-btn {
+    padding: 2px 6px;
+    font-size: 0.72rem;
+}
+
+.fs-keys [aria-pressed="true"] {
+    border-color: #2ee87f;
+    color: #2ee87f;
+}
+
+.fs-swatch {
+    display: inline-block;
+    width: 9px;
+    height: 9px;
+    margin-right: 5px;
+    border-radius: 9px;
+    background: #7d9a90;
+    vertical-align: middle;
+}
+
+.fs-swatch-big {
+    width: 15px;
+    height: 15px;
+}
+
+.fs-ramp {
+    width: 120px;
+    margin: 0;
 }
 
 .fs-info {

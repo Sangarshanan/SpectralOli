@@ -200,6 +200,7 @@ const dslTheme = EditorView.theme({
         fontSize: '0.8rem',
         zIndex: 100
     },
+    '&:not(.cm-focused) .cm-signature-tooltip': { display: 'none' },
 }, { dark: true });
 
 // Runs the real parser/compiler and underlines the first error, if any.
