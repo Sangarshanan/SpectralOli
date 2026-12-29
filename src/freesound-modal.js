@@ -1,443 +1,270 @@
-// Freesound search modal. Design rules, each fixing a bug class the previous version had:
-// 1. Every async action restores its UI state in a `finally` (incl. success), so a
-//    successful load never strands a button on "Loading...".
-// 2. Page navigations are abortable/token-guarded so a slow response can't overwrite newer results.
-// 3. Exactly one <audio> element exists, so two previews can never overlap.
+// Freesound search. Results are dots on a map, where loops that sound alike are close together.
+import { el } from './dom.js';
+import { formatLicense } from './track-dom.js';
+import { layoutLoops, MAP_W, MAP_H } from './loop-map.js';
 
-const API_SEARCH_URL = '/api/freesound/search';
-const API_PAGE_URL = '/api/freesound/page';
-const API_PREVIEW_URL = '/api/freesound/preview';
+const SEARCH_FIELDS = 'id,name,username,duration,license,previews,bpm,images,brightness,sim_laion_clap';
+const PAGE_SIZE = 150; // the most Freesound returns at once
+const HOVER_DELAY = 90; // ms, so crossing the map doesn't play every dot on the way
 
-const PAGE_SIZE = 20;
-const SEARCH_FIELDS = 'id,name,username,duration,license,previews,bpm,images';
-
-// Auditioning wants the smallest/soonest file; loading a track wants the best quality — same endpoint, opposite order.
+// Listening wants the smallest file, loading a track the best one.
 const PREVIEW_QUALITY = ['preview-lq-mp3', 'preview-lq-ogg', 'preview-hq-mp3', 'preview-hq-ogg'];
 const LOAD_QUALITY = ['preview-hq-mp3', 'preview-hq-ogg', 'preview-lq-mp3', 'preview-lq-ogg'];
+const pickUrl = (item, order) => order.map(key => item.previews?.[key]).find(Boolean);
 
-function pickUrl(item, order) {
-    return order.map(key => item.previews?.[key]).find(Boolean);
-}
-
-function proxied(url) {
-    return `${API_PREVIEW_URL}?url=${encodeURIComponent(url)}`;
-}
-
-function readSourceBpm(item) {
-    // Accept either the flat `bpm` field or `ac_analysis.ac_tempo` so metadata isn't silently dropped.
-    const bpm = Number(item.bpm ?? item.ac_analysis?.ac_tempo);
-    return Number.isFinite(bpm) && bpm > 0 ? bpm : null;
-}
-
-function describe(item) {
-    return item.name || `sound ${item.id}`;
+// Dark sounds are blue, bright ones yellow.
+function dotColour({ brightness = 50 }) {
+    const t = Math.min(1, Math.max(0, (brightness - 20) / 60));
+    return `hsl(${230 - 180 * t} 75% ${45 + 15 * t}%)`;
 }
 
 export function setupFreesoundModal({ addTrackFromArrayBuffer, getBpm, getGlobalLoopDuration }) {
-    const el = {
-        openBtn: document.getElementById('queryFreesoundBtn'),
-        modal: document.getElementById('freesoundModal'),
-        closeBtn: document.getElementById('freesoundCloseBtn'),
-        query: document.getElementById('fsQueryInput'),
-        durationMin: document.getElementById('fsDurationMin'),
-        durationMax: document.getElementById('fsDurationMax'),
-        bpmMin: document.getElementById('fsBpmMin'),
-        bpmMax: document.getElementById('fsBpmMax'),
-        sort: document.getElementById('fsSortSelect'),
-        searchBtn: document.getElementById('fsSearchBtn'),
-        status: document.getElementById('fsStatus'),
-        results: document.getElementById('fsResults'),
-        prevBtn: document.getElementById('fsPrevBtn'),
-        nextBtn: document.getElementById('fsNextBtn'),
-        pageInfo: document.getElementById('fsPageInfo'),
-    };
+    const ui = Object.fromEntries(Object.entries({
+        openBtn: 'queryFreesoundBtn', modal: 'freesoundModal', closeBtn: 'freesoundCloseBtn', query: 'fsQueryInput',
+        durationMin: 'fsDurationMin', durationMax: 'fsDurationMax', bpmMin: 'fsBpmMin', bpmMax: 'fsBpmMax',
+        searchBtn: 'fsSearchBtn', backBtn: 'fsBackBtn', status: 'fsStatus', map: 'fsMap', info: 'fsInfo',
+    }).map(([name, id]) => [name, document.getElementById(id)]));
+    ui.map.setAttribute('viewBox', `0 0 ${MAP_W} ${MAP_H}`);
 
-    // One <audio> for the modal's lifetime — keeps the decoder/connection warm between previews.
     const audio = new Audio();
-    audio.preload = 'none';
+    audio.loop = true;
 
-    const session = {
-        page: 1,
-        nextUrl: null,
-        prevUrl: null,
-        navToken: 0,
-        navAbort: null,
-        loading: false,
-        previewBtn: null,
-        lastFocus: null,
-        // True until the user edits a BPM field directly — then it's theirs, we stop syncing it.
-        bpmIsAuto: true,
-    };
+    const views = []; // { dots, status } of every map opened since the last search, the current one last
+    const heard = new Set();
+    let pinned = null; // the clicked circle: keeps playing until it or another one is clicked
+    let hoverTimer = null;
+    let request = null; // AbortController of the search under way
+    let loading = false;
+    let lastFocus = null;
+    let bpmIsAuto = true; // until the user edits a BPM field: then it's theirs, we stop syncing it
 
-    // ── Small UI helpers ────────────────────────────────────────────────────
+    const isOpen = () => ui.modal.classList.contains('open');
+    const setStatus = message => { ui.status.textContent = message; };
 
-    const isOpen = () => el.modal.classList.contains('open');
-    const setStatus = msg => { el.status.textContent = msg; };
-
-    function updatePagination() {
-        el.pageInfo.textContent = `Page ${session.page}`;
-        el.prevBtn.disabled = !session.prevUrl;
-        el.nextBtn.disabled = !session.nextUrl;
-    }
-
-    function setNavBusy(busy) {
-        el.searchBtn.disabled = busy;
-        if (busy) {
-            el.prevBtn.disabled = true;
-            el.nextBtn.disabled = true;
-        } else {
-            updatePagination();
-        }
-    }
-
-    // ── Preview ─────────────────────────────────────────────────────────────
-
-    function setPreviewLabel(btn, label, playing) {
-        btn.textContent = label;
-        btn.classList.toggle('playing', playing);
-    }
+    // ── Listening ───────────────────────────────────────────────────────────
 
     function stopPreview() {
+        clearTimeout(hoverTimer);
         audio.pause();
-        if (session.previewBtn) {
-            setPreviewLabel(session.previewBtn, 'Preview', false);
-            session.previewBtn = null;
-        }
+        pinned = null;
+        ui.map.querySelector('.playing')?.classList.remove('playing');
     }
 
-    function togglePreview(item, btn) {
-        if (session.previewBtn === btn) {
-            stopPreview();
-            return;
-        }
-        stopPreview();
-
-        const url = pickUrl(item, PREVIEW_QUALITY);
-        if (!url) {
-            setStatus('Preview not available for this sound.');
-            return;
-        }
-
-        session.previewBtn = btn;
-        setPreviewLabel(btn, 'Buffering…', true);
-        audio.src = proxied(url);
+    function play(dot, circle) {
+        const [item] = dot.items;
+        ui.map.querySelector('.playing')?.classList.remove('playing');
+        circle.classList.add('playing', 'heard');
+        heard.add(item.id);
+        showInfo(dot);
+        audio.src = pickUrl(item, PREVIEW_QUALITY) ?? '';
         audio.play().catch(err => {
-            if (session.previewBtn !== btn) return; // superseded by another click
-            setStatus(`Preview failed: ${err.message}`);
-            stopPreview();
+            if (err.name !== 'AbortError') setStatus(`Preview failed: ${err.message}`); // aborted: another dot took over
         });
     }
 
-    audio.addEventListener('playing', () => {
-        if (session.previewBtn) setPreviewLabel(session.previewBtn, 'Pause', true);
-    });
-    audio.addEventListener('waiting', () => {
-        if (session.previewBtn) setPreviewLabel(session.previewBtn, 'Buffering…', true);
-    });
-    audio.addEventListener('ended', stopPreview);
-    audio.addEventListener('error', () => {
-        if (!session.previewBtn) return;
-        setStatus('Preview failed to load.');
+    function togglePin(dot, circle) {
+        const wasPinned = pinned === circle;
         stopPreview();
-    });
-
-    // ── Loading a result into a track ───────────────────────────────────────
-
-    async function loadItem(item, btn) {
-        if (session.loading) return;
-
-        const url = pickUrl(item, LOAD_QUALITY);
-        if (!url) {
-            setStatus('No audio available for this sound.');
-            return;
-        }
-
-        session.loading = true;
-        btn.disabled = true;
-        btn.textContent = 'Loading…';
-        stopPreview();
-
-        try {
-            setStatus(`Fetching ${describe(item)}…`);
-            const response = await fetch(proxied(url));
-            if (!response.ok) throw new Error(`fetch failed (HTTP ${response.status})`);
-
-            const raw = await response.arrayBuffer();
-            const sourceBpm = readSourceBpm(item);
-            const name = `${item.name || 'freesound'}_${item.id}`.replace(/\.[^/.]+$/, '');
-            await addTrackFromArrayBuffer(raw, name, sourceBpm, item.license);
-
-            // Tempo is matched at playback time from the loop's length, not time-stretched here.
-            setStatus(sourceBpm
-                ? `Loaded ${describe(item)} — source ${sourceBpm} BPM.`
-                : `Loaded ${describe(item)}.`);
-            closeModal();
-        } catch (err) {
-            setStatus(`Load failed: ${err.message}`);
-        } finally {
-            // Runs on success too. This is the fix for the stranded-button bug.
-            session.loading = false;
-            btn.disabled = false;
-            btn.textContent = 'Load';
-        }
+        if (wasPinned) return;
+        pinned = circle;
+        play(dot, circle);
     }
 
-    // ── Rendering ───────────────────────────────────────────────────────────
+    // ── Drawing ─────────────────────────────────────────────────────────────
 
-    function buildRow(item) {
-        const row = document.createElement('div');
-        row.className = 'fs-item';
-
-        const left = document.createElement('div');
-
-        const title = document.createElement('div');
-        title.textContent = `${item.name || 'untitled'} · @${item.username || 'unknown'}`;
-
-        const meta = document.createElement('div');
-        meta.className = 'fs-meta';
-        const duration = Number.isFinite(item.duration) ? `${item.duration.toFixed(2)}s` : 'unknown';
-        const bpm = readSourceBpm(item);
-        meta.textContent = `id:${item.id} · ${duration}${bpm ? ` · ${bpm} BPM` : ''} · ${item.license || 'license n/a'}`;
-
-        left.append(title, meta);
-
-        const thumbUrl = item.images?.spectral_m;
-        let thumb = null;
-        if (thumbUrl) {
-            thumb = document.createElement('img');
-            thumb.className = 'fs-spectro-thumb';
-            thumb.src = thumbUrl;
-            thumb.alt = `Spectrogram of ${describe(item)}`;
-            thumb.loading = 'lazy';
-            thumb.addEventListener('click', () => showSpectroZoom(item));
-            thumb.addEventListener('error', () => thumb.remove());
-        }
-
-        const actions = document.createElement('div');
-        actions.className = 'fs-actions';
-
-        const previewBtn = document.createElement('button');
-        previewBtn.className = 'fs-preview-btn';
-        previewBtn.textContent = 'Preview';
-        previewBtn.addEventListener('click', () => togglePreview(item, previewBtn));
-
-        const loadBtn = document.createElement('button');
-        loadBtn.className = 'fs-load-btn';
-        loadBtn.textContent = 'Load';
-        loadBtn.addEventListener('click', () => loadItem(item, loadBtn));
-
-        actions.append(previewBtn, loadBtn);
-        row.append(left);
-        if (thumb) row.append(thumb);
-        row.append(actions);
-
-        return row;
-    }
-
-    function showSpectroZoom(item) {
-        const overlay = document.createElement('div');
-        overlay.className = 'fs-spectro-zoom';
-
-        const img = document.createElement('img');
-        img.src = item.images.spectral_l || item.images.spectral_m;
-        img.alt = `Spectrogram of ${describe(item)}`;
-
-        const close = () => overlay.remove();
-        overlay.addEventListener('click', close);
-        document.addEventListener('keydown', function onKey(e) {
-            if (e.key === 'Escape') {
-                close();
-                document.removeEventListener('keydown', onKey);
-            }
+    function drawDot(dot) {
+        const [item] = dot.items;
+        const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+        const attributes = { cx: dot.x, cy: dot.y, r: dot.r, fill: dotColour(item), tabindex: 0, role: 'button', 'aria-label': item.name };
+        for (const [name, value] of Object.entries(attributes)) circle.setAttribute(name, value);
+        circle.classList.toggle('heard', heard.has(item.id));
+        circle.addEventListener('mouseenter', () => {
+            if (!pinned) hoverTimer = setTimeout(play, HOVER_DELAY, dot, circle);
         });
-
-        overlay.appendChild(img);
-        document.body.appendChild(overlay);
+        circle.addEventListener('mouseleave', () => { if (!pinned) stopPreview(); });
+        circle.addEventListener('click', () => togglePin(dot, circle));
+        circle.addEventListener('keydown', e => { if (e.key === 'Enter') togglePin(dot, circle); });
+        return circle;
     }
 
-    function renderResults(results) {
-        if (!results.length) {
-            setStatus('No results. Try a broader query or a wider duration range.');
-            return;
-        }
-
-        el.results.replaceChildren(...results.map(buildRow));
-
-        setStatus(`Found ${results.length} result(s). Preview or load a sound.`);
+    function drawView() {
+        stopPreview();
+        const { dots, status } = views.at(-1);
+        ui.map.replaceChildren(...dots.map(drawDot));
+        ui.info.replaceChildren('Move over the dots to listen, click one to keep it playing.');
+        ui.backBtn.hidden = views.length < 2;
+        setStatus(status);
     }
 
-    // ── Requests ────────────────────────────────────────────────────────────
+    function showInfo(dot) {
+        const [item] = dot.items;
+        const facts = [`@${item.username}`, item.bpm > 0 && `${Math.round(item.bpm)} BPM`, `${item.duration.toFixed(1)} s`, formatLicense(item.license)];
+        const button = (textContent, onclick) => el('button', { className: 'fs-btn', textContent, onclick });
+        const loadBtn = button('Load', () => loadItem(item, loadBtn));
+        ui.info.replaceChildren(
+            ...item.images?.spectral_m ? [el('img', {
+                className: 'fs-spectro-thumb', src: item.images.spectral_m, alt: `Spectrogram of ${item.name}`, onclick: () => showSpectroZoom(item),
+            })] : [],
+            el('div', { className: 'fs-facts' }, el('strong', { textContent: item.name }), facts.filter(Boolean).join(' · ')),
+            ...dot.count > 1 ? [button(`Show all ${dot.count}`, () => openDot(dot))] : [],
+            button('More like this', () => findSimilar(item)),
+            loadBtn,
+        );
+    }
+
+    function showSpectroZoom({ name, images }) {
+        const overlay = el('div', { className: 'fs-spectro-zoom', onclick: () => overlay.remove() },
+            el('img', { src: images.spectral_l || images.spectral_m, alt: `Spectrogram of ${name}` }));
+        document.body.append(overlay);
+    }
+
+    // ── Searching ───────────────────────────────────────────────────────────
 
     function buildFilter() {
-        const filters = [];
-        const minDur = el.durationMin.value.trim();
-        const maxDur = el.durationMax.value.trim();
-        const minBpm = el.bpmMin.value.trim();
-        const maxBpm = el.bpmMax.value.trim();
-
-        if (minDur || maxDur) filters.push(`duration:[${minDur || '0'} TO ${maxDur || '*'}]`);
-        if (minBpm || maxBpm) filters.push(`bpm:[${minBpm || '0'} TO ${maxBpm || '*'}]`);
-        filters.push('tag:loop');
-
-        return filters.join(' ');
+        const range = (field, min, max) => (min.value || max.value) && `${field}:[${min.value || '0'} TO ${max.value || '*'}]`;
+        return [range('duration', ui.durationMin, ui.durationMax), range('bpm', ui.bpmMin, ui.bpmMax), 'tag:loop'].filter(Boolean).join(' ');
     }
 
-    async function getJson(url, signal) {
-        const resp = await fetch(url, { signal });
-        if (!resp.ok) {
-            const body = await resp.text();
-            throw new Error(`HTTP ${resp.status}: ${body.slice(0, 120)}`);
-        }
-        return resp.json();
+    async function fetchLoops({ filter = '', ...params }, signal) {
+        const search = new URLSearchParams({ fields: SEARCH_FIELDS, page_size: PAGE_SIZE, ...params, filter: `${filter} ${buildFilter()}`.trim() });
+        const response = await fetch(`/api/freesound/search?${search}`, { signal });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error);
+        return { total: data.count, results: data.results.filter(item => item.sim_laion_clap) };
     }
 
-    function searchUrl(query, page) {
-        const params = new URLSearchParams({
-            query,
-            page: String(page),
-            page_size: String(PAGE_SIZE),
-            sort: el.sort.value,
-            fields: SEARCH_FIELDS,
-            filter: buildFilter(),
-        });
-        return `${API_SEARCH_URL}?${params}`;
-    }
-
-    function pageUrl(url) {
-        return `${API_PAGE_URL}?${new URLSearchParams({ url })}`;
-    }
-
-    // Single funnel for every page transition: aborting/race-guarding/busy-state restoration live here once.
-    async function navigate(label, buildUrl, nextPage) {
-        session.navAbort?.abort();
-        const abort = new AbortController();
-        session.navAbort = abort;
-        const token = ++session.navToken;
-
+    // Runs `find(signal)` and opens the { dots, status } it resolves to as a new map. A newer search cancels it.
+    async function explore(label, find) {
+        request?.abort();
+        const { signal } = request = new AbortController();
         stopPreview();
-        el.results.replaceChildren();
         setStatus(label);
-        setNavBusy(true);
-
         try {
-            const data = await getJson(buildUrl(), abort.signal);
-            if (token !== session.navToken) return; // a newer navigation won
-
-            session.page = nextPage();
-            session.nextUrl = data.next || null;
-            session.prevUrl = data.previous || null;
-            renderResults(data.results || []);
-        } catch (err) {
-            if (err.name === 'AbortError' || token !== session.navToken) return;
-            setStatus(`Error: ${err.message}`);
-        } finally {
-            if (token === session.navToken) {
-                session.navAbort = null;
-                setNavBusy(false);
+            const view = await find(signal);
+            if (signal.aborted) return;
+            if (!view.dots.length) {
+                setStatus('Nothing found. Try other words or a wider BPM or duration range.');
+                return;
             }
+            views.push(view);
+            drawView();
+        } catch (err) {
+            if (!signal.aborted) setStatus(`Error: ${err.message}`);
         }
     }
 
     function doSearch() {
-        const query = el.query.value.trim();
+        const query = ui.query.value.trim();
         if (!query) {
             setStatus('Enter a search query first.');
-            el.query.focus();
+            ui.query.focus();
             return;
         }
-        return navigate('Searching Freesound…', () => searchUrl(query, 1), () => 1);
+        return explore('Searching Freesound…', async signal => {
+            const { total, results } = await fetchLoops({ query, group_by_pack: 1 }, signal);
+            if (!signal.aborted && results.length) views.length = 0;
+            const more = total > PAGE_SIZE ? `, the first ${PAGE_SIZE} of ${total} packs and single loops: narrow the search to see others` : '';
+            const dots = layoutLoops(results);
+            return { dots, status: `“${query}”: ${dots.length} dots${more}.` };
+        });
     }
 
-    function goNext() {
-        if (!session.nextUrl) return;
-        const url = session.nextUrl;
-        return navigate('Loading next page…', () => pageUrl(url), () => session.page + 1);
-    }
+    const findSimilar = item => explore(`Looking for loops like ${item.name}…`, async signal => {
+        const { results } = await fetchLoops({ similar_to: item.id, similarity_space: 'laion_clap', group_by_pack: 1 }, signal);
+        const { n_from_same_pack: _, ...single } = item; // its pack is already among the results
+        const dots = layoutLoops([single, ...results.filter(({ id }) => id !== item.id)]);
+        return { dots, status: `${dots.length} dots that sound like ${item.name}.` };
+    });
 
-    function goPrev() {
-        if (!session.prevUrl) return;
-        const url = session.prevUrl;
-        return navigate('Loading previous page…', () => pageUrl(url), () => Math.max(1, session.page - 1));
+    // Every loop behind a dot: the rest of its packs, and the lookalikes folded into it.
+    const openDot = dot => explore('Opening…', async signal => {
+        const found = await Promise.all(dot.items.map(async item => {
+            if (!item.more_from_same_pack) return [item];
+            // Freesound's link to the rest of the pack leaves out our own filters.
+            const link = new URL(item.more_from_same_pack).searchParams;
+            const { results } = await fetchLoops({ query: link.get('query') ?? '', filter: link.get('filter') }, signal);
+            return [item, ...results];
+        }));
+        const loops = [...new Map(found.flat().map(({ n_from_same_pack: _, ...item }) => [item.id, item])).values()];
+        return { dots: layoutLoops(loops, false), status: `${loops.length} related loops by @${dot.items[0].username}.` };
+    });
+
+    // ── Loading a loop into a track ─────────────────────────────────────────
+
+    async function loadItem(item, btn) {
+        if (loading) return;
+        loading = btn.disabled = true;
+        stopPreview();
+        try {
+            setStatus(`Fetching ${item.name}…`);
+            const response = await fetch(`/api/freesound/preview?url=${encodeURIComponent(pickUrl(item, LOAD_QUALITY))}`);
+            if (!response.ok) throw new Error(`fetch failed (HTTP ${response.status})`);
+            const name = `${item.name}_${item.id}`.replace(/\.[^/.]+$/, '');
+            await addTrackFromArrayBuffer(await response.arrayBuffer(), name, item.bpm > 0 ? item.bpm : null, item.license);
+            setStatus(`Loaded ${item.name}.`);
+            closeModal();
+        } catch (err) {
+            setStatus(`Load failed: ${err.message}`);
+        } finally {
+            loading = btn.disabled = false;
+        }
     }
 
     // ── Open / close ────────────────────────────────────────────────────────
 
-    // Only fills blanks, so reopening never discards values the user typed.
-    function prefillFilters() {
-        const duration = getGlobalLoopDuration();
-        if (!el.durationMin.value && !el.durationMax.value) {
-            el.durationMin.value = Math.max(0, duration - 10).toFixed(1);
-            el.durationMax.value = (duration + 10).toFixed(1);
-        }
-
-        syncBpmFromGlobal();
-    }
-
-    // Keeps the BPM range following the global BPM until the user types their own
-    // numbers (session.bpmIsAuto); safe whether the modal is open/closed or fields are blank.
+    // Keeps the BPM range following the global BPM until the user types their own numbers.
     function syncBpmFromGlobal() {
-        if (!session.bpmIsAuto) return;
+        if (!bpmIsAuto) return;
         const bpm = getBpm();
-        el.bpmMin.value = String(Math.max(1, Math.round(bpm - 20)));
-        el.bpmMax.value = String(Math.round(bpm + 20));
+        ui.bpmMin.value = Math.max(1, Math.round(bpm - 20));
+        ui.bpmMax.value = Math.round(bpm + 20);
     }
 
     function openModal() {
-        session.lastFocus = document.activeElement;
-        prefillFilters();
-        updatePagination();
-        el.modal.classList.add('open');
-        el.modal.setAttribute('aria-hidden', 'false');
-        el.query.focus();
-        el.query.select();
+        lastFocus = document.activeElement;
+        // Only fills blanks, so reopening never discards values the user typed.
+        if (!ui.durationMin.value && !ui.durationMax.value) {
+            const duration = getGlobalLoopDuration();
+            ui.durationMin.value = Math.max(0, duration - 10).toFixed(1);
+            ui.durationMax.value = (duration + 10).toFixed(1);
+        }
+        syncBpmFromGlobal();
+        ui.modal.classList.add('open');
+        ui.modal.setAttribute('aria-hidden', 'false');
+        ui.query.focus();
+        ui.query.select();
     }
 
+    // Stops a search under way; a track that is loading still finishes.
     function closeModal() {
         stopPreview();
-        // In-flight page requests are aborted; an in-flight track load is left running deliberately.
-        session.navAbort?.abort();
-        session.navAbort = null;
-        setNavBusy(false);
-
-        el.modal.classList.remove('open');
-        el.modal.setAttribute('aria-hidden', 'true');
-        session.lastFocus?.focus?.();
-        session.lastFocus = null;
+        request?.abort();
+        ui.modal.classList.remove('open');
+        ui.modal.setAttribute('aria-hidden', 'true');
+        lastFocus?.focus?.();
     }
 
     // ── Wiring ──────────────────────────────────────────────────────────────
 
-    el.openBtn.addEventListener('click', openModal);
-    el.closeBtn.addEventListener('click', closeModal);
-    el.searchBtn.addEventListener('click', doSearch);
-    el.prevBtn.addEventListener('click', goPrev);
-    el.nextBtn.addEventListener('click', goNext);
-
-    for (const input of [el.query, el.durationMin, el.durationMax, el.bpmMin, el.bpmMax]) {
-        input.addEventListener('keydown', e => {
-            if (e.key !== 'Enter') return;
-            e.preventDefault();
-            doSearch();
-        });
-    }
-    el.sort.addEventListener('change', () => {
-        if (el.query.value.trim()) doSearch();
+    ui.openBtn.addEventListener('click', openModal);
+    ui.closeBtn.addEventListener('click', closeModal);
+    ui.searchBtn.addEventListener('click', doSearch);
+    ui.backBtn.addEventListener('click', () => {
+        request?.abort();
+        views.pop();
+        drawView();
     });
-
-    // Once the user edits a BPM field themselves, we stop overwriting it on global BPM changes.
-    for (const input of [el.bpmMin, el.bpmMax]) {
-        input.addEventListener('input', () => { session.bpmIsAuto = false; });
+    for (const input of [ui.query, ui.durationMin, ui.durationMax, ui.bpmMin, ui.bpmMax]) {
+        input.addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(); });
     }
-
-    el.modal.addEventListener('click', e => {
-        if (e.target === el.modal) closeModal();
-    });
-
+    for (const input of [ui.bpmMin, ui.bpmMax]) input.addEventListener('input', () => { bpmIsAuto = false; });
+    ui.modal.addEventListener('click', e => { if (e.target === ui.modal) closeModal(); });
     window.addEventListener('keydown', e => {
-        if (e.key === 'Escape' && isOpen()) closeModal();
+        if (e.key !== 'Escape' || !isOpen()) return;
+        const zoom = document.querySelector('.fs-spectro-zoom');
+        if (zoom) zoom.remove();
+        else closeModal();
     });
-
-    updatePagination();
 
     return { syncBpmFromGlobal };
 }

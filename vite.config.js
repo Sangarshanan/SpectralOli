@@ -38,27 +38,6 @@ export default defineConfig(({ mode }) => {
                         }
                     });
 
-                    server.middlewares.use('/api/freesound/page', async (req, res) => {
-                        try {
-                            if (!apiKey) {
-                                json(res, 500, { error: 'Missing FREESOUND_API_KEY in server env' });
-                                return;
-                            }
-
-                            const url = new URL(req.url, 'http://localhost');
-                            const targetUrl = url.searchParams.get('url');
-                            if (!isAllowedFreesoundUrl(targetUrl)) {
-                                json(res, 400, { error: 'Invalid pagination URL' });
-                                return;
-                            }
-
-                            const data = await fetchFreesoundJson(targetUrl, apiKey);
-                            json(res, 200, data);
-                        } catch (err) {
-                            json(res, 500, { error: err.message });
-                        }
-                    });
-
                     server.middlewares.use('/api/freesound/preview', async (req, res) => {
                         try {
                             const url = new URL(req.url, 'http://localhost');

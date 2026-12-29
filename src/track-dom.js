@@ -1,5 +1,5 @@
 import { TRACK_SPEC_W, TRACK_SPEC_H, TRACK_WAVE_W, TRACK_WAVE_H } from './constants.js';
-import { trackLanes } from './dom.js';
+import { trackLanes, el } from './dom.js';
 import { state } from './state.js';
 import { tryCompileDSL, parse, hasSeqStatement, TRANSFORM_NAMES } from './dsl.js';
 import { setupWaveformDrag, drawTrackWaveform } from './waveform.js';
@@ -81,7 +81,7 @@ const SUGGESTION_GROUPS = {
     ]
 };
 
-function formatLicense(license) {
+export function formatLicense(license) {
     if (!license) return '';
     const lower = license.toLowerCase();
     if (lower.includes('zero') || lower.includes('cc0')) return 'CC0';
@@ -96,12 +96,6 @@ function formatLicense(license) {
 }
 
 // Creates an element with these properties and children.
-function el(tag, props, ...children) {
-    const element = Object.assign(document.createElement(tag), props);
-    element.append(...children);
-    return element;
-}
-
 export function buildTrackDOM(track) {
     const canvas = (className, width, height) => el('canvas', { className, width, height });
 
