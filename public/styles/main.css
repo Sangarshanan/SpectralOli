@@ -1101,17 +1101,12 @@ body {
     stroke-width: 3;
 }
 
-.fs-legend,
-.fs-legend > div {
+.fs-legend {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 4px 12px;
-}
-
-.fs-legend {
     flex-shrink: 0;
-    justify-content: space-between;
     padding: 6px 14px;
     font-size: 0.72rem;
     color: #7d9a90;
@@ -1139,13 +1134,7 @@ body {
     height: 9px;
     margin-right: 5px;
     border-radius: 9px;
-    background: #7d9a90;
     vertical-align: middle;
-}
-
-.fs-swatch-big {
-    width: 15px;
-    height: 15px;
 }
 
 .fs-ramp {
