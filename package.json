@@ -20,6 +20,6 @@
   "main": "src/main.js",
   "keywords": [],
   "author": "",
-  "license": "ISC",
+  "license": "GPL-3.0-only",
   "description": ""
 }
