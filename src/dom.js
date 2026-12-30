@@ -17,3 +17,9 @@ export const recordLoopCloseBtn = document.getElementById('recordLoopCloseBtn');
 export const recordBarsSelect = document.getElementById('recordBarsSelect');
 export const recordLoopBtn    = document.getElementById('recordLoopBtn');
 export const recordLoopStatus = document.getElementById('recordLoopStatus');
+
+export function el(tag, props, ...children) {
+    const element = Object.assign(document.createElement(tag), props);
+    element.append(...children);
+    return element;
+}

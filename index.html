@@ -83,13 +83,6 @@
                 <div class="fs-query-row">
                     <input id="fsQueryInput" type="text" placeholder="Eat some loops today..."
                         aria-label="Search query" />
-                    <select id="fsSortSelect" aria-label="Sort by">
-                        <option value="score">Relevance</option>
-                        <option value="rating_desc">Rating</option>
-                        <option value="downloads_desc">Downloads</option>
-                        <option value="duration_asc">Duration Asc</option>
-                        <option value="duration_desc">Duration Desc</option>
-                    </select>
                     <button id="fsSearchBtn" class="fs-search-btn">Search</button>
                 </div>
                 <div class="fs-filters-row">
@@ -115,17 +108,24 @@
                             <span class="fs-filter-unit">bpm</span>
                         </div>
                     </div>
+                    <label class="fs-filter-group">
+                        <span class="fs-filter-label">Color by</span>
+                        <select id="fsColorBy">
+                            <option value="brightness">Brightness</option>
+                            <option value="busyness">Busyness</option>
+                            <option value="tempo">Tempo</option>
+                            <option value="key">Key</option>
+                        </select>
+                    </label>
                 </div>
             </div>
-            <div id="fsStatus" class="fs-status">Enter query and search.</div>
-            <div id="fsResults" class="fs-results"></div>
-            <div class="fs-footer">
-                <div id="fsPageInfo" class="fs-page-info">Page 1</div>
-                <div class="fs-page-controls">
-                    <button id="fsPrevBtn" class="fs-page-btn" disabled>Prev</button>
-                    <button id="fsNextBtn" class="fs-page-btn" disabled>Next</button>
-                </div>
+            <div class="fs-status">
+                <button id="fsBackBtn" class="fs-btn" hidden>← Back</button>
+                <span id="fsStatus" role="status">Enter query and search.</span>
             </div>
+            <svg id="fsMap" class="fs-map" aria-label="Search results"></svg>
+            <div id="fsLegend" class="fs-legend"></div>
+            <div id="fsInfo" class="fs-info">Loops that sound alike are close together.</div>
         </div>
     </div>
 
